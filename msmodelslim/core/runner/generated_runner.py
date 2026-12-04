@@ -154,7 +154,7 @@ class GeneratedProcessUnit:
         self.processor.postprocess(batch_request)
         if batch_request.outputs is not None:
             self.data_recorder.output = batch_request.outputs
-        if hasattr(torch, "npu"):
+        if hasattr(torch, "npu") and torch.npu.is_available():
             gc.collect()
             torch.npu.empty_cache()
             get_logger().debug(
@@ -163,7 +163,7 @@ class GeneratedProcessUnit:
                 format_memory_size(get_device_allocated_memory()),
                 format_memory_size(get_device_reserved_memory()),
             )
-        elif hasattr(torch, "cuda"):
+        elif torch.cuda.is_available():
             gc.collect()
             torch.cuda.empty_cache()
             get_logger().debug(

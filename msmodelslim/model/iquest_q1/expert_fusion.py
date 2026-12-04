@@ -28,12 +28,14 @@ See the Mulan PSL v2 for more details.
 
 而 vLLM-ascend 的 IQuest-Q1 实现按融合后的整块专家加载，可部署 checkpoint 中必须是::
 
-    model.layers.{L}.mlp.experts.routed_experts.w13_weight        [E, 2I, H]
+    model.layers.{L}.mlp.experts.routed_experts.w13_weight        [E, 2I, H/2] (MXFP4)
     model.layers.{L}.mlp.experts.routed_experts.w13_weight_scale
-    model.layers.{L}.mlp.experts.routed_experts.w2_weight         [E, H, I]
+    model.layers.{L}.mlp.experts.routed_experts.w2_weight         [E, H, I/2] (MXFP4)
     model.layers.{L}.mlp.experts.routed_experts.w2_weight_scale
 
-``ExpertFuser`` 挂在保存器的落盘钩子上：逐专家张量先在这一层内缓存，等一层写完后
+``ExpertFuser`` 沿输出维拼接 gate/up，保留列维的权重打包和尺度布局。MXFP8 权重
+列数分别为 H 和 I，MXFP4 权重每字节两个 E2M1 元素，共享尺度列数分别为 H/32 和 I/32。
+保存时逐专家张量先在这一层内缓存，等一层写完后
 一次性拼好写出。因此不需要在量化结束后对整个 checkpoint 再做一遍读写。
 """
 

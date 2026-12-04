@@ -34,10 +34,10 @@ See the Mulan PSL v2 for more details.
 与 deepseek_v4 的差异只有一处：IQuest-Q1 的 MoE 专家在 checkpoint 里是融合
 张量（``mlp.experts.fc`` [E,2I,H] / ``mlp.experts.proj`` [E,H,I]），而量化器
 要看到纯线性层，所以这层加载时把融合张量展开成逐专家 ``nn.Linear``，同时把
-融合张量留给前向 einsum 用（见 ``IQuestQ1MoE.capture_fused_weights``）。
+融合张量留给原始专家前向使用。W4A8 伪量化投影由 MoE 的 top-k 前向直接调用。
 
-保存阶段仍由 ``ExpertFuser`` 把逐专家张量融回 vLLM-ascend 的
-``routed_experts`` 布局，一条命令直接产出可部署权重。
+保存阶段由 ``ExpertFuser`` 把逐专家张量融回 vLLM-Ascend 的
+``routed_experts`` 布局。启用 K 中心化标定时一并保存全注意力层的统计表。
 """
 
 import os
@@ -49,13 +49,17 @@ from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
 from unittest.mock import patch
 
 import torch
+from pydantic import BaseModel, ConfigDict
 from safetensors import safe_open
 from torch import nn
 from tqdm import tqdm
 
 from msmodelslim.core.base.protocol import ProcessRequest
 from msmodelslim.core.const import DeviceType
-from msmodelslim.core.quant_service.modelslim_v1.save.interface import AscendV1SaveTransformInterface
+from msmodelslim.core.quant_service.modelslim_v1.save.interface import (
+    AscendV1SaveInterface,
+    AscendV1SaveTransformInterface,
+)
 from msmodelslim.model.common.layer_wise_forward import (
     TransformersForwardBreak,
     generated_decoder_layer_visit_func,
@@ -86,6 +90,33 @@ from .iquest_q1_model import (
 MAX_CALIB_SEQ_LEN = int(os.environ.get("IQUEST_CALIB_SEQ_LEN", "4096"))
 
 
+class IQuestQ1AdapterConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    calibrate_k_center: bool = False
+
+
+class _KCenterStats:
+    def __init__(self):
+        self.totals = None
+        self.tokens = 0
+
+    def observe(self, _module: nn.Module, inputs: Tuple[torch.Tensor, ...]) -> None:
+        # The FA3 K placeholder receives post-RoPE keys in [batch, heads, tokens, head_dim].
+        key = inputs[0].detach().float()
+        sums = torch.stack((key.sum(dim=(0, 2)), key.abs().sum(dim=(0, 2)))).cpu()
+        self.totals = sums if self.totals is None else self.totals + sums
+        self.tokens += key.shape[0] * key.shape[2]
+
+    def table(self) -> torch.Tensor:
+        if self.totals is None or self.tokens == 0 or not torch.isfinite(self.totals).all():
+            raise InvalidModelError(
+                "K 中心化统计为空或包含非有限值。",
+                action="检查标定样本与全注意力层的 FA3 K 挂点。",
+            )
+        return self.totals / self.tokens
+
+
 @contextmanager
 def default_dtype(dtype):
     """临时改 torch 默认 dtype（建模块用），退出时还原。"""
@@ -104,10 +135,13 @@ class IQuestQ1ModelAdapter(
     ModelSlimPipelineInterfaceV1,
     FA3QuantAdapterInterface,
     AscendV1SaveTransformInterface,
+    AscendV1SaveInterface,
 ):
     def __init__(self, model_type: str, model_path: Path, trust_remote_code: bool = False):
         super().__init__(model_type, model_path, trust_remote_code)
         self._expert_fuser = ExpertFuser(self.config.num_experts)
+        self._calibrate_k_center = False
+        self._k_center_stats: Dict[int, _KCenterStats] = {}
         types = layer_types(self.config)
         get_logger().info(
             "IQuest-Q1: %d layers (%d full / %d sliding, window=%s), %d experts top-%d",
@@ -118,6 +152,9 @@ class IQuestQ1ModelAdapter(
             self.config.num_experts,
             self.config.num_experts_per_tok,
         )
+
+    def apply_adapter_config(self, config: IQuestQ1AdapterConfig) -> None:
+        self._calibrate_k_center = config.calibrate_k_center
 
     # ===== ModelInfoInterface =====
 
@@ -278,6 +315,7 @@ class IQuestQ1ModelAdapter(
 
     def init_model(self, device: DeviceType = DeviceType.NPU) -> nn.Module:
         """只建 1 层壳，其余层按需 append。"""
+        self._k_center_stats.clear()
         origin = self.config.num_hidden_layers
         get_logger().info("Initializing IQuest-Q1 shell with 1 template layer (%d total)", origin)
         try:
@@ -365,7 +403,11 @@ class IQuestQ1ModelAdapter(
                 continue
             prefix = f"{name}." if name else ""
             root_module.set_submodule(f"{prefix}fa_q", FA3QuantPlaceHolder(ratio=1.0))
-            root_module.set_submodule(f"{prefix}fa_k", FA3QuantPlaceHolder(ratio=1.0))
+            fa_k = FA3QuantPlaceHolder(ratio=1.0)
+            if self._calibrate_k_center and module.sliding_window is None:
+                stats = self._k_center_stats.setdefault(module.layer_idx, _KCenterStats())
+                fa_k.register_forward_pre_hook(stats.observe)
+            root_module.set_submodule(f"{prefix}fa_k", fa_k)
             root_module.set_submodule(f"{prefix}fa_v", FA3QuantPlaceHolder(ratio=1.0))
             get_logger().info("Injected FA3 placeholders into %s", full_name)
 
@@ -386,3 +428,23 @@ class IQuestQ1ModelAdapter(
 
     def ascendv1_flush_save_entries(self, write_tensor: Callable, write_desc: Callable) -> None:
         self._expert_fuser.flush(write_tensor, write_desc)
+
+    def ascendv1_save_postprocess(self, model: nn.Module, save_directory: str) -> None:
+        if not self._calibrate_k_center:
+            return
+        full_layers = {
+            idx for idx, kind in enumerate(layer_types(self.config)[:self._visit_limit()])
+            if kind == "full_attention"
+        }
+        missing = sorted(full_layers - self._k_center_stats.keys())
+        if missing:
+            raise InvalidModelError(
+                f"全注意力层缺少 K 中心化统计: {missing}",
+                action="为这些层启用 fa3_quant，并使用包含静态分支的校准配方。",
+            )
+        tables = {idx: self._k_center_stats[idx].table() for idx in sorted(full_layers)}
+        out = Path(save_directory) / "kv_center"
+        out.mkdir(exist_ok=True)
+        for idx, table in tables.items():
+            torch.save(table, out / f"{idx}.pt")
+        get_logger().info("Exported K center tables for %d full-attention layers", len(tables))

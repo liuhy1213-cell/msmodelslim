@@ -1,0 +1,62 @@
+# IQuest-Q1 candidate for the all-layer MXFP8 KV cache runtime.
+apiversion: modelslim_v1
+
+metadata:
+  config_id: iquest_q1_w4a8c8_mxfp4
+  label:
+    w_bit: 4
+    a_bit: 8
+    is_sparse: false
+    kv_cache: true
+
+spec:
+  # The AscendV1 save transform reassembles all experts in one process.
+  runner: layer_wise
+  model_adapter:
+    calibrate_k_center: true
+
+  process:
+    - type: linear_quant
+      qconfig:
+        act:
+          scope: per_block
+          dtype: mxfp8
+          symmetric: true
+          method: minmax
+        weight:
+          scope: per_block
+          dtype: mxfp4
+          symmetric: true
+          method: minmax
+      include:
+        - "model.layers.*.self_attn.*_proj"
+        - "model.layers.*.mlp.experts.*"
+        - "model.layers.*.mlp.gate_proj"
+        - "model.layers.*.mlp.up_proj"
+        - "model.layers.*.mlp.down_proj"
+
+    # Q/K derive scales online. V uses calibrated E8M0 per-channel scales.
+    - type: fa3_quant
+      details:
+        fa_q:
+          dtype: mxfp8
+          scope: per_block
+          symmetric: true
+          method: minmax
+        fa_k:
+          dtype: mxfp8
+          scope: per_block
+          symmetric: true
+          method: minmax
+        fa_v:
+          dtype: mxfp8
+          scope: per_channel
+          symmetric: true
+          method: minmax
+      include:
+        - "model.layers.*.self_attn"
+
+  dataset: qwen3_cot_w4a4.json
+  save:
+    - type: ascendv1_saver
+      part_file_size: 4

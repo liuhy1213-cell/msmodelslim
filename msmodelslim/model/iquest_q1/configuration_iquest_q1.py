@@ -131,8 +131,7 @@ class IQuestQ1Config(PretrainedConfig):
         self.logit_scale = logit_scale
         self.moe_router_dtype = moe_router_dtype
         self.enable_lm_head_fp32 = enable_lm_head_fp32
-        self.tie_word_embeddings = tie_word_embeddings
-        super().__init__(**kwargs)
+        super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
 
 
 __all__ = ["IQuestQ1Config"]

@@ -2,7 +2,7 @@
 """量化产物自检：分片、shard 完整性、FA3 描述、fa_v scale 形状。
 
 用法:
-    python3 verify_quant.py <量化产物目录> [--mode v1|c8] [--layers 88] [--fa-layers full|all]
+    python3 verify_quant.py <量化产物目录> [--mode v1|c8|w4a8c8] [--layers 88] [--fa-layers full|all]
 
 `--fa-layers all` 用于本任务的 SWA V-scale 配方（88 层全部带 fa_v.scale）；
 默认 `full` 保持仓库原有 25 Full 契约。kv_center 始终只要求 25 个 Full 层。
@@ -14,6 +14,8 @@ import glob
 import json
 import os
 import sys
+from collections import defaultdict
+from pathlib import Path
 
 import torch
 
@@ -30,10 +32,104 @@ def fail(msg):
     sys.exit(1)
 
 
+def verify_w4a8c8(directory, weight_map, desc):
+    """检查 W4A8C8 成品的全部目标矩阵与 V/K 附件，不读取大权重张量。"""
+    from safetensors import safe_open
+
+    from msmodelslim.model.iquest_q1.configuration_iquest_q1 import IQuestQ1Config
+    from msmodelslim.model.iquest_q1.iquest_q1_model import layer_types
+
+    root = Path(directory)
+    cfg = IQuestQ1Config.from_json_file(str(root / "config.json"))
+    w4_tag = "W4A8_MXFP"
+    fa_tag = "QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL"
+    scale_file = "c8_kv_v_scales.safetensors"
+    if desc.get("model_quant_type") != w4_tag or desc.get("group_size") != 32:
+        fail("W4A8_MXFP 的 model_quant_type 或 group_size=32 缺失")
+    if desc.get("kv_cache_type") != "K_DYNAMIC_V_STATIC_MXFP8_PER_CHANNEL":
+        fail("缺少 MXFP8 KV cache 元数据，请先完成成品整理")
+    if any(key.endswith(".fa_v.offset") for key in weight_map.keys() | desc.keys()):
+        fail("索引或描述仍包含 fa_v.offset")
+
+    expected = defaultdict(dict)
+
+    def require(key, shape):
+        shard = weight_map.get(key)
+        if not shard:
+            fail(f"缺少张量 {key}")
+        if Path(shard).name != shard:
+            fail(f"{key} 的 shard 名称无效")
+        expected[shard][key] = shape
+
+    def packed(weight_key, shape):
+        rows, inner = shape[:-1], shape[-1]
+        if inner % 32:
+            fail(f"{weight_key} 的输入维度 {inner} 无法按 32 通道分块")
+        for key, width in ((weight_key, inner // 2), (weight_key + "_scale", inner // 32)):
+            if desc.get(key) != w4_tag:
+                fail(f"{key} 缺少 {w4_tag} 描述")
+            require(key, (*rows, width))
+
+    hidden = cfg.hidden_size
+    q_width = cfg.num_attention_heads * cfg.head_dim
+    kv_width = cfg.num_key_value_heads * cfg.head_dim
+    full_layers = set()
+    v_keys = set()
+    for layer, kind in enumerate(layer_types(cfg)):
+        base = f"model.layers.{layer}"
+        attn = f"{base}.self_attn"
+        for proj, shape in {"q": (q_width, hidden), "k": (kv_width, hidden),
+                            "v": (kv_width, hidden), "o": (hidden, q_width)}.items():
+            packed(f"{attn}.{proj}_proj.weight", shape)
+        v_key = f"{attn}.fa_v.scale"
+        v_keys.add(v_key)
+        if (weight_map.get(v_key) != scale_file or desc.get(v_key) != "FAQuant"
+                or desc.get(f"{attn}.quant_type") != fa_tag):
+            fail(f"{attn} 的 C8 描述或 V scale 外置索引不匹配")
+        require(v_key, (kv_width,))
+        if kind == "full_attention":
+            full_layers.add(str(layer))
+
+        mlp = f"{base}.mlp"
+        if layer in cfg.mlp_only_layers:
+            intermediate = cfg.dense_intermediate_size
+            for proj in ("gate", "up", "down"):
+                shape = (hidden, intermediate) if proj == "down" else (intermediate, hidden)
+                packed(f"{mlp}.{proj}_proj.weight", shape)
+        else:
+            experts, intermediate = cfg.num_experts, cfg.intermediate_size
+            packed(f"{mlp}.experts.routed_experts.w13_weight", (experts, 2 * intermediate, hidden))
+            packed(f"{mlp}.experts.routed_experts.w2_weight", (experts, hidden, intermediate))
+            for proj in ("gate", "up", "down"):
+                alias = f"{mlp}.experts.0.{proj}_proj.weight"
+                if desc.get(alias) != w4_tag or alias in weight_map:
+                    fail(f"{alias} 必须是仅写入描述的 MoE 量化类型别名")
+
+    if {key for key in weight_map if key.endswith(".fa_v.scale")} != v_keys:
+        fail("V scale 索引层集合与模型层集合不一致")
+    for shard, tensors in expected.items():
+        with safe_open(str(root / shard), framework="pt", device="cpu") as handle:
+            for key, shape in tensors.items():
+                tensor = handle.get_slice(key)
+                if tuple(tensor.get_shape()) != shape or tensor.get_dtype() != "U8":
+                    fail(f"{key} 的形状或 dtype 不符，期望 U8{shape}")
+
+    tables = {file.stem: file for file in (root / "kv_center").glob("*.pt")}
+    if set(tables) != full_layers:
+        fail(f"K 中心化表层集合不符，差异 {sorted(set(tables) ^ full_layers)}")
+    for path in tables.values():
+        table = torch.load(path, weights_only=True, map_location="cpu")
+        if (not isinstance(table, torch.Tensor)
+                or table.shape != (2, cfg.num_key_value_heads, cfg.head_dim)
+                or table.dtype != torch.float32 or not torch.isfinite(table).all()):
+            fail(f"{path.name} 的 K 中心化表无效")
+    print(f"[PASS] W4A8C8 packed weights and scales, V={len(v_keys)} layers, K center={len(tables)} layers")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out_dir")
-    ap.add_argument("--mode", choices=["v1", "c8"], default=None)
+    ap.add_argument("--mode", choices=["v1", "c8", "w4a8c8"], default=None)
     ap.add_argument("--layers", type=int, default=88)
     ap.add_argument("--fa-layers", choices=["full", "all"], default="full")
     args = ap.parse_args()
@@ -73,6 +169,10 @@ def main():
     print(f"desc keys     : {len(desc)}")
     print(f"weight_scale  : {len(q_keys)}")
     print(f"routed_experts: {len(routed)}")
+
+    if args.mode == "w4a8c8":
+        verify_w4a8c8(args.out_dir, weight_map, desc)
+        return
 
     fa_scale = [k for k in desc if k.endswith(".self_attn.fa_v.scale")]
     fa_layers = sorted({int(k.split(".")[2]) for k in fa_scale})

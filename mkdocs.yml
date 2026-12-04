@@ -89,6 +89,7 @@ nav:
           - 常见代码示例: "zh/user_guide/traditional_quantization_v0/quantization_and_sparse_quantization_scenario_import_code_examples.md"
   - 六、开发者指南:
       - 架构说明: "zh/contributing/development_guide/architecture.md"
+      - 新量化方案开发指南: "zh/contributing/development_guide/new_quantization_scheme.md"
       - 编码规范: "zh/contributing/development_guide/coding_standards.md"
       - LLM大模型接入指南: "zh/knowledge_base/ptq/llm/integration_guide_large_language_model_quantization.md"
       - 多模态理解模型接入: "zh/knowledge_base/ptq/vlm/integration_guide_vision_transformer_quantization.md"

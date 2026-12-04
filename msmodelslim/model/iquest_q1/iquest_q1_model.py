@@ -18,7 +18,7 @@ See the Mulan PSL v2 for more details.
 -------------------------------------------------------------------------
 """
 
-"""Pure-torch calibration model for IQuest-Q1 (W8A8C8-MXFP8 quantization).
+"""Pure-torch calibration model for IQuest-Q1.
 
 逐行对齐上游推理实现：
 ``https://github.com/IQuestLab/vllm-iquest-q1/blob/main/src/vllm_iquest_q1/model.py``
@@ -38,7 +38,8 @@ See the Mulan PSL v2 for more details.
 
 MoE 专家在 checkpoint 里是融合张量（``mlp.experts.fc`` [E,2I,H] /
 ``mlp.experts.proj`` [E,H,I]），这里既展开成逐专家 ``nn.Linear``（量化器要看到
-纯线性层），又把融合张量作为普通属性留一份给前向 einsum 用。
+纯线性层），又保留融合张量供原始校准路径使用。导入 W4A8 IR 后，已量化的
+专家使用其伪量化投影参与逐层前向。
 """
 
 from typing import Optional
@@ -46,6 +47,8 @@ from typing import Optional
 import torch
 import torch.nn.functional as F
 from torch import nn
+
+from msmodelslim.ir import W4A8MXDynamicPerBlockFakeQuantLinear
 
 
 UNSUPPORTED_SHARED_KV = "shared_kv_num_layers>0 未适配：该层没有 k_norm 且 KV 复用源层"
@@ -370,8 +373,16 @@ class IQuestQ1MoE(nn.Module):
                 continue
             idx = sorted_tok[start : start + n]
             rows = x[idx].to(gate3.dtype)
-            act = F.silu(rows @ gate3[e].t()) * (rows @ up3[e].t())
-            final.index_add_(0, idx, (act @ down3[e].t()).float() * sorted_w[start : start + n].unsqueeze(-1))
+            fc = self.experts.fc[str(e)]
+            down_proj = self.experts.proj[str(e)].down_proj
+            projections = (fc.gate_proj, fc.up_proj, down_proj)
+            if any(isinstance(proj, W4A8MXDynamicPerBlockFakeQuantLinear) for proj in projections):
+                act = F.silu(fc.gate_proj(rows)) * fc.up_proj(rows)
+                expert_output = down_proj(act)
+            else:
+                act = F.silu(rows @ gate3[e].t()) * (rows @ up3[e].t())
+                expert_output = act @ down3[e].t()
+            final.index_add_(0, idx, expert_output.float() * sorted_w[start : start + n].unsqueeze(-1))
             start += n
         return final.to(x.dtype).view(orig_shape)
 
