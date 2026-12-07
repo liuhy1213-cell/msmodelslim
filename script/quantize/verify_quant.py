@@ -2,7 +2,9 @@
 """量化产物自检：分片、shard 完整性、FA3 描述、fa_v scale 形状。
 
 用法:
-    python3 verify_quant.py <量化产物目录> [--mode v1|c8|w4a8c8] [--layers 88] [--fa-layers full|all]
+    python3 verify_quant.py <量化产物目录> [--mode v1|c8|w4a8c8|w4a4c8] [--layers 88] [--fa-layers full|all]
+
+混合模式 `w4a4c8` 需要 `--moe-w4a4-layers` 指定预期的 W4A4 MoE 层，例如 `1,5,9`。
 
 `--fa-layers all` 用于本任务的 SWA V-scale 配方（88 层全部带 fa_v.scale）；
 默认 `full` 保持仓库原有 25 Full 契约。kv_center 始终只要求 25 个 Full 层。
@@ -32,26 +34,33 @@ def fail(msg):
     sys.exit(1)
 
 
-def verify_w4a8c8(directory, weight_map, desc):
-    """检查 W4A8C8 成品的全部目标矩阵与 V/K 附件，不读取大权重张量。"""
+def verify_mxfp4_c8(directory, weight_map, desc, moe_w4a4_layers=None):
+    """检查 W4A8/C8 或混合 W4A4/W4A8/C8 产物的逐层契约。"""
     from safetensors import safe_open
 
-    from msmodelslim.model.iquest_q1.configuration_iquest_q1 import IQuestQ1Config
+    from msmodelslim.model.iquest_q1.configuration_iquest_q1 import IQuestQ1Config, parse_moe_layer_ids
     from msmodelslim.model.iquest_q1.iquest_q1_model import layer_types
 
     root = Path(directory)
     cfg = IQuestQ1Config.from_json_file(str(root / "config.json"))
-    w4_tag = "W4A8_MXFP"
+    try:
+        w4a4_layers = set() if moe_w4a4_layers is None else parse_moe_layer_ids(moe_w4a4_layers, cfg)
+    except ValueError as error:
+        fail(str(error))
+    w4a8_tag = "W4A8_MXFP"
+    w4a4_tag = "W4A4_MXFP4"
+    model_tag = w4a4_tag if w4a4_layers else w4a8_tag
     fa_tag = "QK_MXFP8_DYNAMIC_V_MXFP8_PER_CHANNEL"
     scale_file = "c8_kv_v_scales.safetensors"
-    if desc.get("model_quant_type") != w4_tag or desc.get("group_size") != 32:
-        fail("W4A8_MXFP 的 model_quant_type 或 group_size=32 缺失")
+    if desc.get("model_quant_type") != model_tag or desc.get("group_size") != 32:
+        fail(f"预期 model_quant_type={model_tag}、group_size=32")
     if desc.get("kv_cache_type") != "K_DYNAMIC_V_STATIC_MXFP8_PER_CHANNEL":
         fail("缺少 MXFP8 KV cache 元数据，请先完成成品整理")
     if any(key.endswith(".fa_v.offset") for key in weight_map.keys() | desc.keys()):
         fail("索引或描述仍包含 fa_v.offset")
 
     expected = defaultdict(dict)
+    expected_w4a4 = set()
 
     def require(key, shape):
         shard = weight_map.get(key)
@@ -61,13 +70,18 @@ def verify_w4a8c8(directory, weight_map, desc):
             fail(f"{key} 的 shard 名称无效")
         expected[shard][key] = shape
 
-    def packed(weight_key, shape):
+    def require_desc(key, tag):
+        if desc.get(key) != tag:
+            fail(f"{key} 预期 {tag}，实际 {desc.get(key)}")
+        if tag == w4a4_tag:
+            expected_w4a4.add(key)
+
+    def packed(weight_key, shape, tag=w4a8_tag):
         rows, inner = shape[:-1], shape[-1]
         if inner % 32:
             fail(f"{weight_key} 的输入维度 {inner} 无法按 32 通道分块")
         for key, width in ((weight_key, inner // 2), (weight_key + "_scale", inner // 32)):
-            if desc.get(key) != w4_tag:
-                fail(f"{key} 缺少 {w4_tag} 描述")
+            require_desc(key, tag)
             require(key, (*rows, width))
 
     hidden = cfg.hidden_size
@@ -98,13 +112,18 @@ def verify_w4a8c8(directory, weight_map, desc):
                 packed(f"{mlp}.{proj}_proj.weight", shape)
         else:
             experts, intermediate = cfg.num_experts, cfg.intermediate_size
-            packed(f"{mlp}.experts.routed_experts.w13_weight", (experts, 2 * intermediate, hidden))
-            packed(f"{mlp}.experts.routed_experts.w2_weight", (experts, hidden, intermediate))
+            tag = w4a4_tag if layer in w4a4_layers else w4a8_tag
+            packed(f"{mlp}.experts.routed_experts.w13_weight", (experts, 2 * intermediate, hidden), tag)
+            packed(f"{mlp}.experts.routed_experts.w2_weight", (experts, hidden, intermediate), tag)
             for proj in ("gate", "up", "down"):
                 alias = f"{mlp}.experts.0.{proj}_proj.weight"
-                if desc.get(alias) != w4_tag or alias in weight_map:
+                require_desc(alias, tag)
+                if alias in weight_map:
                     fail(f"{alias} 必须是仅写入描述的 MoE 量化类型别名")
 
+    actual_w4a4 = {key for key, tag in desc.items() if tag == w4a4_tag and key != "model_quant_type"}
+    if extras := sorted(actual_w4a4 - expected_w4a4):
+        fail(f"发现计划外的 W4A4 描述: {extras[:5]}")
     if {key for key in weight_map if key.endswith(".fa_v.scale")} != v_keys:
         fail("V scale 索引层集合与模型层集合不一致")
     for shard, tensors in expected.items():
@@ -123,16 +142,20 @@ def verify_w4a8c8(directory, weight_map, desc):
                 or table.shape != (2, cfg.num_key_value_heads, cfg.head_dim)
                 or table.dtype != torch.float32 or not torch.isfinite(table).all()):
             fail(f"{path.name} 的 K 中心化表无效")
-    print(f"[PASS] W4A8C8 packed weights and scales, V={len(v_keys)} layers, K center={len(tables)} layers")
+    print(f"[PASS] {model_tag} packed weights and scales, W4A4 expert layers={sorted(w4a4_layers)}, "
+          f"V={len(v_keys)} layers, K center={len(tables)} layers")
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out_dir")
-    ap.add_argument("--mode", choices=["v1", "c8", "w4a8c8"], default=None)
+    ap.add_argument("--mode", choices=["v1", "c8", "w4a8c8", "w4a4c8"], default=None)
+    ap.add_argument("--moe-w4a4-layers", help="comma-separated layer IDs for --mode w4a4c8")
     ap.add_argument("--layers", type=int, default=88)
     ap.add_argument("--fa-layers", choices=["full", "all"], default="full")
     args = ap.parse_args()
+    if (args.mode == "w4a4c8") != (args.moe_w4a4_layers is not None):
+        ap.error("--mode w4a4c8 and --moe-w4a4-layers must be used together")
     d = args.out_dir
 
     for name in REQUIRED_FILES:
@@ -170,8 +193,8 @@ def main():
     print(f"weight_scale  : {len(q_keys)}")
     print(f"routed_experts: {len(routed)}")
 
-    if args.mode == "w4a8c8":
-        verify_w4a8c8(args.out_dir, weight_map, desc)
+    if args.mode in ("w4a8c8", "w4a4c8"):
+        verify_mxfp4_c8(args.out_dir, weight_map, desc, args.moe_w4a4_layers)
         return
 
     fa_scale = [k for k in desc if k.endswith(".self_attn.fa_v.scale")]

@@ -138,6 +138,27 @@ python3 -m msmodelslim.cli quant \
 2. 发实际覆盖滑窗边界与长上下文的请求。确认 full/SWA V scale 均已加载，full 层 K 表按实际 TP rank 正确切分。对比同口径的 BF16 或 W8A8C8 基线，保留采样、并发、输入输出长度和缓存条件。
 3. 依次验证 MTP、目标并行拓扑及融合算子。记录任务准确率、空答案、异常 EOS、截断和每次生成长度，并记录显存、TTFT、TPOT 与吞吐。权重方案效果与融合后端兼容性分别验收。
 
+### 2.5 按层试点 MoE W4A4
+
+`MOE_W4A4_LAYERS` 接收从 0 开始的模型层编号，如 `1,5,9`。脚本根据源 `config.json` 校验编号，并拒绝稠密层、重复项和越界编号。每个选中层的全部 routed experts 的 gate/up/down 都使用 MXFP4 权重和动态 MXFP4 激活。未选中的专家、Attention 投影和稠密 MLP 使用 MXFP4 权重与动态 MXFP8 激活。
+
+脚本从 W4A8C8 基线生成两个匹配范围互斥的 `linear_quant` 处理器，并在输出目录保存 `iquest_q1_mixed_quant_recipe.yaml`。校准前向运行实际选中的专家假量化投影。后续层的 K/V 统计使用这个混合精度前向传播的结果。全层 C8 仍使用动态 MXFP8 Q/K 和静态逐通道 MXFP8 V，K 中心化表只写入 full-attention 层。MTP 从源模型的 `mtp/` 原样带入（源模型包含时）。
+
+在 Linux 昇腾容器、仓库根目录下执行。`MODEL_PATH` 需指向有完整 BF16 权重、配置和 tokenizer 的目录，`OUT` 需为空目录或新目录。安装与量化应使用同一个 Python。
+
+```bash
+python3 -m pip install .
+unset IQUEST_MAX_LAYERS
+export MODEL_PATH=/mnt/sfs_turbo/models/IQuest-Q1
+export OUT=/mnt/sfs_turbo/models/IQuest-Q1-W4A4-W4A8-C8-pilot-1-5-9
+export MOE_W4A4_LAYERS=1,5,9
+export DEVICE=npu:0
+bash script/quantize/iquest_q1_w4a8c8_oneshot.sh
+python3 script/quantize/verify_quant.py "$OUT" --mode w4a4c8 --moe-w4a4-layers "$MOE_W4A4_LAYERS"
+```
+
+整包 `model_quant_type` 按 AscendV1 的优先级为 `W4A4_MXFP4`。vLLM-Ascend 根据逐层描述分派算子，选中专家层的 fused 权重、scale 和 `experts.0.*` 别名为 `W4A4_MXFP4`，其余目标投影为 `W4A8_MXFP`。校验会核对每个目标张量的标记、权重打包与共享尺度的形状、专家别名、C8 的 V scale 和 full 层 K 表。真机加载时沿用 `--quantization ascend --kv-cache-dtype mxfp8`，再检查目标 NPU/CANN 和 EP 路径能否执行 W4A4 MoE 算子。
+
 ## 3. 新量化方案开发步骤
 
 ### 3.1 明确推理端契约

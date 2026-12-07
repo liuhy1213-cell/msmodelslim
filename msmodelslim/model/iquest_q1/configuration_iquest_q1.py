@@ -134,4 +134,19 @@ class IQuestQ1Config(PretrainedConfig):
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
 
 
+def parse_moe_layer_ids(selection: str, config: IQuestQ1Config) -> set[int]:
+    """Resolve a comma-separated selection of complete, zero-based MoE layers."""
+    parts = [part.strip() for part in selection.split(",")]
+    if not all(part.isdecimal() for part in parts):
+        raise ValueError("Use a comma-separated list of zero-based MoE layer IDs, e.g. 1,5,9")
+    layers = {int(part) for part in parts}
+    if len(layers) != len(parts):
+        raise ValueError("Duplicate MoE layer IDs in the selection")
+    valid = set(range(config.num_hidden_layers)) - set(config.mlp_only_layers)
+    invalid = sorted(layers - valid)
+    if invalid:
+        raise ValueError(f"Layer IDs {invalid} are dense or out of range for this checkpoint")
+    return layers
+
+
 __all__ = ["IQuestQ1Config"]

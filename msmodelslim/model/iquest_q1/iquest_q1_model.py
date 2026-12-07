@@ -48,10 +48,11 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from msmodelslim.ir import W4A8MXDynamicPerBlockFakeQuantLinear
+from msmodelslim.ir import W4A4MXDynamicPerBlockFakeQuantLinear, W4A8MXDynamicPerBlockFakeQuantLinear
 
 
 UNSUPPORTED_SHARED_KV = "shared_kv_num_layers>0 未适配：该层没有 k_norm 且 KV 复用源层"
+_MX_EXPERT_QUANT_LINEARS = (W4A4MXDynamicPerBlockFakeQuantLinear, W4A8MXDynamicPerBlockFakeQuantLinear)
 
 
 def get_layer_sliding_window_size(config, layer_idx: int) -> Optional[int]:
@@ -376,7 +377,7 @@ class IQuestQ1MoE(nn.Module):
             fc = self.experts.fc[str(e)]
             down_proj = self.experts.proj[str(e)].down_proj
             projections = (fc.gate_proj, fc.up_proj, down_proj)
-            if any(isinstance(proj, W4A8MXDynamicPerBlockFakeQuantLinear) for proj in projections):
+            if any(isinstance(proj, _MX_EXPERT_QUANT_LINEARS) for proj in projections):
                 act = F.silu(fc.gate_proj(rows)) * fc.up_proj(rows)
                 expert_output = down_proj(act)
             else:
