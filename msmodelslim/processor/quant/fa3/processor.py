@@ -169,13 +169,17 @@ class _FA3PerChannelObserver(nn.Module):
         return getattr(impl, "max_val", None)
 
     @torch.no_grad()
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, fit_positions: Optional[torch.Tensor] = None) -> torch.Tensor:
         # (B, H, S, D) → (B, S, H, D) → (B*S, H*D)，沿 N 归约得到 channel-wise min/max
         x_t = x.transpose(-2, -3)
         samples = x_t.reshape(-1, x_t.shape[-1] * x_t.shape[-2])
         sync = self._dist_helper is not None and self._dist_helper.is_shared(self._name)
         if self.v_scale_fitter is not None:
-            self.v_scale_fitter.update(samples)
+            fit_samples = samples
+            if fit_positions is not None:
+                selected = x_t.index_select(-3, fit_positions.to(device=x.device))
+                fit_samples = selected.reshape(-1, samples.shape[-1])
+            self.v_scale_fitter.update(fit_samples)
         self._observer.update(samples, sync=sync)
         self._audit_rows += int(samples.shape[0])
         self._audit_calls += 1

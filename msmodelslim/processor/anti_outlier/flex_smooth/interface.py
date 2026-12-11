@@ -21,9 +21,15 @@ See the Mulan PSL v2 for more details.
 
 from abc import ABC, abstractmethod
 from typing import List
+
+from torch import nn
+
 from msmodelslim.core.graph.adapter_types import AdapterConfig
 
 
 class FlexSmoothQuantInterface(ABC):
     @abstractmethod
     def get_adapter_config_for_subgraph(self) -> List[AdapterConfig]: ...
+
+    def prepare_smooth_subgraphs(self, module: nn.Module, subgraphs: List[AdapterConfig]) -> None:
+        """Allow an adapter to expose selected subgraphs in its calibration forward."""

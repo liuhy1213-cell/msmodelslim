@@ -1,0 +1,83 @@
+# IQuest-Q1 SmoothQuant + MoE AWQ, with SWA V scale fitting during export.
+# The mixed-length dataset includes fit and holdout trajectories.
+apiversion: modelslim_v1
+metadata:
+  config_id: iquest_q1_w8a8c8_scalealg1_ln2_sq_awq_all
+  score: 0
+  verified_model_types: []
+  label:
+    w_bit: 8
+    a_bit: 8
+    is_sparse: false
+    kv_cache: true
+
+default_w8a8_dynamic: &mxfp8_w8a8
+  act:
+    scope: per_block
+    dtype: mxfp8
+    symmetric: true
+    method: minmax
+  weight:
+    scope: per_block
+    dtype: mxfp8
+    symmetric: true
+    method: minmax
+
+spec:
+  runner: layer_wise
+  model_adapter:
+    qfa_full_qk_scale_alg: 1
+    qfa_swa_qk_scale_alg: 1
+    qfa_p_mode: ln2_aligned
+    qfa_full_p_scale: 448
+    qfa_qk_rotation: none
+    swa_v_scale_fit: true
+    calibration_max_seq_len: 16384
+  process:
+    - type: iquest_ffn_smooth_quant
+      alpha: 0.5
+      forward_on_skip: false
+      include: ["model.layers.*"]
+
+    - type: flex_awq_ssz
+      qconfig: *mxfp8_w8a8
+      enable_subgraph_type: [up-down]
+      include: ["model.layers.*.mlp.experts.fc.*.up_proj"]
+
+    - type: linear_quant
+      qconfig: *mxfp8_w8a8
+      include:
+        - "*self_attn*"
+        - "*mlp.experts*"
+        - model.layers.0.mlp.gate_proj
+        - model.layers.0.mlp.up_proj
+        - model.layers.0.mlp.down_proj
+      exclude:
+        - "*sink*"
+
+    - type: fa3_quant
+      details:
+        fa_q:
+          dtype: mxfp8
+          scope: per_block
+          symmetric: true
+          method: minmax
+        fa_k:
+          dtype: mxfp8
+          scope: per_block
+          symmetric: true
+          method: minmax
+        fa_v:
+          dtype: mxfp8
+          scope: per_channel
+          symmetric: true
+          method: minmax
+      include:
+        - "model.layers.*.self_attn"
+      exclude:
+        - "*sink*"
+
+  dataset: records.jsonl
+  save:
+    - type: ascendv1_saver
+      part_file_size: 4

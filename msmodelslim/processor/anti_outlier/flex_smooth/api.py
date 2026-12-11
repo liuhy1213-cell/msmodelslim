@@ -25,6 +25,7 @@ from typing import Type, Tuple
 import torch
 from torch import nn
 
+from msmodelslim.ir.qal import QDType
 from msmodelslim.ir.qal.qregistry import QFuncRegistry
 from msmodelslim.processor.anti_outlier.common.subgraph_type import (
     UpDownSubgraph,
@@ -208,10 +209,10 @@ def flex_smooth_impl_non_fusion_linear(
 
 
 @torch.no_grad()
-def get_optimal_alpha_beta(config: FlexAWQSSZConfig, act, linear: nn.Linear):
+def get_optimal_alpha_beta(config: FlexAWQSSZConfig, act, linear: nn.Linear, **search_options):
     if config.alpha is None:
         searcher = FlexAWQSSZAlphaBetaSearcher(qconfig=config.qconfig)
-        best_alpha, normal_mse_best = searcher.search_alpha(act, linear)
+        best_alpha, normal_mse_best = searcher.search_alpha(act, linear, **search_options)
         get_logger().debug(f"Found optimal alpha: {best_alpha:.6f}, MSE: {normal_mse_best:.6f}")
     else:
         best_alpha = config.alpha
@@ -247,6 +248,19 @@ def flex_awq_ssz_impl_up_down(subgraph: Subgraph, config: FlexAWQSSZConfig, cont
     tmp_device = next(subgraph.up_proj.parameters()).device
     dtype = subgraph.down_proj.weight.dtype
     act = validate_and_process_tensors(context, tmp_device, dtype)
+    if config.qconfig.act.dtype == QDType.MXFP8 and config.qconfig.weight.dtype == QDType.MXFP8:
+        act_scales = act.float().abs().mean(dim=0)
+
+        def scale_for_alpha(alpha):
+            # Search and fold the same scale, including its rounding to the
+            # expert dtype. A zero-activation channel uses the identity scale.
+            scale = act_scales.pow(alpha).clamp_min(1e-5)
+            return torch.where(act_scales > 0, scale, 1.0).to(dtype)
+
+        best_alpha, _ = get_optimal_alpha_beta(config, act, subgraph.down_proj, scale_for_alpha=scale_for_alpha)
+        SubgraphFusionFactory.apply_fusion_to_subgraph(subgraph, scales={'scales': scale_for_alpha(best_alpha)})
+        return
+
     act_scales = torch.mean(torch.abs(act), dim=0, keepdim=True)[0]
     best_alpha, best_beta = get_optimal_alpha_beta(config, act, subgraph.down_proj)
     w_scale = compute_weight_scale(subgraph.down_proj.weight, dtype)

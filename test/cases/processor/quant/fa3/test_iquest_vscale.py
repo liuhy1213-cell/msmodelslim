@@ -61,7 +61,8 @@ def processor_case(marked=True, dtype="mxfp8", scope="per_channel"):
     return root.block, proc, BatchProcessRequest(name="block", module=root.block, datas=None, outputs=None)
 
 
-def test_processor_preserves_full_and_fits_multihead_batched_swa(tmp_path, monkeypatch):
+@pytest.mark.parametrize("sample_positions", [False, True])
+def test_processor_preserves_full_and_fits_multihead_batched_swa(tmp_path, monkeypatch, sample_positions):
     ref = reference_fitter()
     audit = tmp_path / "v_scale.jsonl"
     monkeypatch.setenv("IQUEST_VSCALE_AUDIT", str(audit))
@@ -75,10 +76,12 @@ def test_processor_preserves_full_and_fits_multihead_batched_swa(tmp_path, monke
         v = torch.randn(batch, 2, length, 128, generator=rng).bfloat16()
         v[:, 0, :, 0] = 0
         v[:, 1, :, 2] = -1.875  # Baseline clips to 1.75.
+        positions = torch.arange(0, length, 3) if sample_positions else None
         for head, hist in enumerate(histograms):
-            hist.update(v[:, head].reshape(-1, 128))
+            selected = v[:, head] if positions is None else v[:, head].index_select(1, positions)
+            hist.update(selected.reshape(-1, 128))
         assert block.full.fa_v(v) is v
-        assert block.swa.fa_v(v) is v
+        assert block.swa.fa_v(v, fit_positions=positions) is v
     proc.postprocess(request)
     baseline = (block.full.fa_v.input_scale.float() + 127).to(torch.uint8).numpy().reshape(2, 128)
     output = (block.swa.fa_v.input_scale.float() + 127).to(torch.uint8).numpy().reshape(2, 128)

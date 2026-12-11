@@ -1,4 +1,4 @@
-"""CPU checks for IQuest-Q1's optional exact-max QFA probability simulation."""
+"""CPU checks for IQuest-Q1's QFA probability replay."""
 
 import math
 from types import SimpleNamespace
@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from msmodelslim.model.iquest_q1.iquest_q1_model import IQuestQ1Attention
-from msmodelslim.model.iquest_q1.qfa_p import exact_max_pv
+from msmodelslim.model.iquest_q1.qfa_p import exact_max_pv, ln2_aligned_pv
 
 
 def e4m3fn_value(code):
@@ -24,7 +24,7 @@ def nearest_e4m3fn(x):
     return e4m3fn_value(closest)
 
 
-def scalar_oracle(scores, values, p_scale, block_size, sink):
+def scalar_oracle(scores, values, p_scale, block_size, sink, *, align_max=False):
     """Reconstruct each key's coefficient in final-row coordinates without a running accumulator."""
     output = values.new_zeros((*scores.shape[:-1], values.shape[-1]))
     for b, h, q in torch.cartesian_prod(*(torch.arange(n) for n in scores.shape[:-1])).tolist():
@@ -40,6 +40,9 @@ def scalar_oracle(scores, values, p_scale, block_size, sink):
                 continue
             end = (key // block_size + 1) * block_size
             prefix_max = max(row[:end])
+            if align_max:
+                ln2 = math.log(2)
+                prefix_max = math.ceil(prefix_max / ln2) * ln2
             rounded = nearest_e4m3fn(p_scale * math.exp(s - prefix_max))
             factors.append(rounded * math.exp(prefix_max - maximum) / (p_scale * total))
         raw = torch.tensor(factors, dtype=torch.float64) @ values[b, h].double()
@@ -70,7 +73,8 @@ def test_quantize_unnormalized_numerator_only(p_scale):
 
 @pytest.mark.parametrize("p_scale", [1.0, 448.0])
 @pytest.mark.parametrize("window", [None, 2], ids=["causal", "sliding_window"])
-def test_prefix_maximum_mask_and_learned_sink(p_scale, window):
+@pytest.mark.parametrize("replay", [exact_max_pv, ln2_aligned_pv])
+def test_prefix_maximum_mask_and_learned_sink(p_scale, window, replay):
     # K=7 leaves an incomplete last block. The maximum first stays in an old
     # block, then moves to a later block. The SWA rows may start fully masked.
     logits = torch.tensor([1.1, 0.6, -2.1, -1.3, 1.9, 3.6, 0.3])
@@ -83,17 +87,32 @@ def test_prefix_maximum_mask_and_learned_sink(p_scale, window):
     scores.masked_fill_(~visible, -torch.inf)
     inputs = torch.eye(7).expand(1, 2, 7, 7).to(torch.bfloat16)
     sink = torch.linspace(-1.4, 2.8, 14).reshape(1, 2, 7, 1)
-    actual = exact_max_pv(scores, inputs, p_scale=p_scale, block_size=2, sink_logits=sink)
-    expected = scalar_oracle(scores, inputs, p_scale, 2, sink)
+    actual = replay(scores, inputs, p_scale=p_scale, block_size=2, sink_logits=sink)
+    expected = scalar_oracle(scores, inputs, p_scale, 2, sink, align_max=replay is ln2_aligned_pv)
     torch.testing.assert_close(actual, expected, atol=0, rtol=0)
 
 
+def test_ln2_aligned_rescales_first_block_by_exact_power_of_two():
+    scores = torch.tensor([[[[0.2, -0.8, 0.9, 0.5]]]])
+    values = torch.eye(4).reshape(1, 1, 4, 4)
+    actual = ln2_aligned_pv(scores, values, p_scale=448, block_size=2)
+    # The running grid moves from ln(2) to 2*ln(2); only the first block
+    # contributes to output channel zero, with a factor of exactly 1/2.
+    ln2 = math.log(2)
+    first = nearest_e4m3fn(448 * math.exp(scores.flatten()[0].item() - ln2))
+    denominator = 448 * sum(math.exp(s - 2 * ln2) for s in scores.flatten().tolist())
+    torch.testing.assert_close(actual.flatten()[0], torch.tensor(0.5 * first / denominator))
+    torch.testing.assert_close(actual, scalar_oracle(scores, values, 448, 2, None, align_max=True))
+    assert not torch.allclose(actual, exact_max_pv(scores, values, p_scale=448, block_size=2))
+
+
 @pytest.mark.parametrize("p_scale", [1.0, 448.0])
-def test_sink_receives_unscaled_lse_and_empty_rows(p_scale):
+@pytest.mark.parametrize("replay", [exact_max_pv, ln2_aligned_pv])
+def test_sink_receives_unscaled_lse_and_empty_rows(p_scale, replay):
     scores = torch.tensor([[[[-torch.inf] * 4, [-torch.inf, -torch.inf, 0.0, -torch.inf]]]])
     sink = torch.zeros(1, 1, 2, 1)
     values = torch.ones(1, 1, 4, 1)
-    actual = exact_max_pv(scores, values, p_scale=p_scale, block_size=2, sink_logits=sink)
+    actual = replay(scores, values, p_scale=p_scale, block_size=2, sink_logits=sink)
     torch.testing.assert_close(actual.flatten(), torch.tensor([0.0, 0.5]))
     if p_scale == 448:
         scaled_lse_result = 448.0 / 449.0
