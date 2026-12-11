@@ -35,6 +35,10 @@ from .flex_smooth import (
 from .flex_smooth.api import flex_smooth_quant, flex_awq_ssz
 from .iter_smooth import IterSmoothProcessorConfig, IterSmoothProcessor
 from .iter_smooth.api import iter_smooth
+from .iquest_ffn_smooth_quant import (
+    IQuestFFNSmoothQuantProcessor,
+    IQuestFFNSmoothQuantProcessorConfig,
+)
 from .oasq import OASQProcessorConfig, OASQProcessor
 from .smooth_quant import SmoothQuantProcessorConfig, SmoothQuantProcessor
 from .smooth_quant.api import smooth_quant
@@ -45,6 +49,8 @@ __all__ = [
     "SmoothQuantProcessorConfig",
     "IterSmoothProcessor",
     "IterSmoothProcessorConfig",
+    "IQuestFFNSmoothQuantProcessor",
+    "IQuestFFNSmoothQuantProcessorConfig",
     "OASQProcessor",
     "OASQProcessorConfig",
     "FlexSmoothQuantProcessor",

@@ -1,0 +1,77 @@
+# IQuest-Q1 W8A8C8，一次标定中拟合 SWA 的 V 尺度。
+apiversion: modelslim_v1
+
+metadata:
+  config_id: iquest_q1_w8a8c8_scalealg1_vfit
+  score: 0
+  verified_model_types: []
+  label:
+    w_bit: 8
+    a_bit: 8
+    is_sparse: False
+    kv_cache: True
+
+default_w8a8_dynamic: &mxfp8_w8a8
+  act:
+    scope: "per_block"
+    dtype: "mxfp8"
+    symmetric: True
+    method: "minmax"
+  weight:
+    scope: "per_block"
+    dtype: "mxfp8"
+    symmetric: True
+    method: "minmax"
+
+spec:
+  model_adapter:
+    qfa_full_qk_scale_alg: 1
+    qfa_swa_qk_scale_alg: 1
+    qfa_p_mode: exact_max
+    # 对应现场 Full MX recipe；SWA 的 p_scale 也是 448。
+    qfa_full_p_scale: 448
+    qfa_qk_rotation: none
+    swa_v_scale_fit: true
+  process:
+    # 权重/激活：attention + MoE 逐专家 + layer0 稠密 MLP（与原 C8 配方一致）
+    - type: "linear_quant"
+      qconfig: *mxfp8_w8a8
+      include:
+        - "*self_attn*"
+        - "*mlp.experts*"
+        - "model.layers.0.mlp.gate_proj"
+        - "model.layers.0.mlp.up_proj"
+        - "model.layers.0.mlp.down_proj"
+      exclude:
+        - "*sink*"
+
+    # KV cache C8：Q/K 动态 per-block，V 静态 per-channel（E8M0）。
+    # 全部 88 层 attention 进入本处理器：SWA 也走真实 V 统计。
+    - type: "fa3_quant"
+      details:
+        fa_q:
+          dtype: "mxfp8"
+          scope: "per_block"
+          symmetric: True
+          method: "minmax"
+        fa_k:
+          dtype: "mxfp8"
+          scope: "per_block"
+          symmetric: True
+          method: "minmax"
+        fa_v:
+          dtype: "mxfp8"
+          scope: "per_channel"
+          symmetric: True
+          method: "minmax"
+
+      include:
+        - "model.layers.*.self_attn"
+      exclude:
+        - "*sink*"
+
+  dataset: qwen3_cot_w4a4.json
+
+  save:
+    - type: "ascendv1_saver"
+      part_file_size: 4

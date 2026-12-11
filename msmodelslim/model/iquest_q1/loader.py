@@ -38,3 +38,8 @@ except ValueError:
 
 class IQuestQ1AdapterLoader(BaseModelAdapterLoader):
     ADAPTER_CLASS_PATH = "msmodelslim.model.iquest_q1.model_adapter:IQuestQ1ModelAdapter"
+
+    def get_adapter_config_class(self):
+        from .model_adapter import IQuestQ1AdapterConfig
+
+        return IQuestQ1AdapterConfig

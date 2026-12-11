@@ -47,8 +47,18 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
+from .qfa_p import exact_max_pv, ln2_aligned_pv
+from .qk_rotation import rotate_qk
+
 
 UNSUPPORTED_SHARED_KV = "shared_kv_num_layers>0 未适配：该层没有 k_norm 且 KV 复用源层"
+
+# Keep the established calibration path byte-for-byte for ordinary inputs.  A
+# 16K IQuest sequence would otherwise materialize a [B, 48, T, T] FP32 score
+# tensor, so long inputs compute the same full-key attention in bounded query
+# row tiles instead.
+_MAX_UNTILED_ATTENTION_TOKENS = 4096
+_LONG_ATTENTION_QUERY_TILE = 256
 
 
 def get_layer_sliding_window_size(config, layer_idx: int) -> Optional[int]:
@@ -146,6 +156,9 @@ class IQuestQ1Attention(nn.Module):
 
         # 滑窗：None 表示 full attention（因果但对整条可见）。
         self.sliding_window = get_layer_sliding_window_size(config, layer_idx)
+        self.qfa_p_scale: Optional[float] = None
+        self.qfa_p_ln2_aligned = False
+        self.qfa_qk_rotation = "none"
 
         self.q_proj = nn.Linear(self.hidden_size, self.q_size, bias=False)
         self.k_proj = nn.Linear(self.hidden_size, self.kv_size, bias=False)
@@ -191,20 +204,28 @@ class IQuestQ1Attention(nn.Module):
         x_rot = x_rot * cos[:, None, :] + _rotate_half_neox(x_rot) * sin[:, None, :]
         return torch.cat((x_rot, x_pass), dim=-1)
 
-    def _attn_mask(self, positions: torch.Tensor, dtype) -> torch.Tensor:
-        """[T, T] bool：True 表示可见（causal + 可选滑窗，含当前 token）。"""
+    def _attn_mask(
+        self, positions: torch.Tensor, dtype, key_positions: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """[Tq, Tk] bool：True 表示可见（causal + 可选滑窗，含当前 token）。"""
+        del dtype  # Kept in the signature for compatibility with the original call site.
         q_pos = positions[:, None]
-        k_pos = positions[None, :]
+        k_pos = (positions if key_positions is None else key_positions)[None, :]
         keep = k_pos <= q_pos
         if self.sliding_window is not None:
             keep = keep & (k_pos > (q_pos - self.sliding_window))
         return keep
 
+    def project_v(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Project V into the exact [batch, KV heads, tokens, head width] FA3 layout."""
+        bsz, seq_len, _ = hidden_states.shape
+        return self.v_proj(hidden_states).view(bsz, seq_len, self.num_kv_heads, self.head_dim).transpose(1, 2)
+
     def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
         bsz, seq_len, _ = hidden_states.shape
         q = self.q_proj(hidden_states).view(bsz, seq_len, self.num_heads, self.head_dim)
         k = self.k_proj(hidden_states).view(bsz, seq_len, self.num_kv_heads, self.head_dim)
-        v = self.v_proj(hidden_states).view(bsz, seq_len, self.num_kv_heads, self.head_dim)
+        v = self.project_v(hidden_states)
 
         # per-head QK norm，在 RoPE 之前（上游 IQuestQ1Attention.forward）
         q = self.q_norm(q)
@@ -217,9 +238,22 @@ class IQuestQ1Attention(nn.Module):
         # [B, H, T, D]
         q = q.transpose(1, 2)
         k = k.transpose(1, 2)
-        v = v.transpose(1, 2)
 
         # ===== FA3 挂点（qk-norm/RoPE 之后，attention kernel 之前）=====
+        # H is orthonormal, so QH @ (KH)^T and QH @ (sinkH)^T preserve the
+        # original logits before quantization.  Keep the checkpoint parameter
+        # untouched and rotate only the tensor consumed by this forward.
+        sink_key = self.sink_k if self.enable_sink_attention else None
+        if self.qfa_qk_rotation != "none":
+            q = rotate_qk(q, self.qfa_qk_rotation)
+            k = rotate_qk(k, self.qfa_qk_rotation)
+            if sink_key is not None:
+                # VA keeps the rotated learned sink in FP32; unlike Q/K it is
+                # not written to a BF16 activation tensor before the dot.
+                sink_key = rotate_qk(sink_key.float(), self.qfa_qk_rotation)
+
+        # The deployed QFA sink reads Q before the FP8 cast.
+        sink_query = q if self.enable_sink_attention and self.qfa_p_scale is not None else None
         if hasattr(self, "fa_q"):
             q = self.fa_q(q)
         if hasattr(self, "fa_k"):
@@ -231,24 +265,65 @@ class IQuestQ1Attention(nn.Module):
         # GQA：query head h 属于 kv head h // group（kv-major 布局）
         k_full = k.repeat_interleave(self.group, dim=1)
         v_full = v.repeat_interleave(self.group, dim=1)
+        qfa_pv = ln2_aligned_pv if self.qfa_p_ln2_aligned else exact_max_pv
 
-        scores = torch.matmul(q.float(), k_full.float().transpose(-2, -1)) * self.scaling
-        keep = self._attn_mask(positions, scores.dtype)
-        scores = scores.masked_fill(~keep, float("-inf"))
-
-        probs = torch.softmax(scores, dim=-1)
-
-        if self.enable_sink_attention:
-            # sink 是额外一列（value 为 0），永远可见，只贡献一个 logit
-            q_kv = q.float().view(bsz, self.num_kv_heads, self.group, seq_len, self.head_dim)
-            sink_logit = (
-                (q_kv * self.sink_k.float().view(1, self.num_kv_heads, 1, 1, self.head_dim)).sum(-1)
-                * self.scaling
-            )  # [B, KV, G, T] -> [B, H, T]
-            sink_logit = sink_logit.view(bsz, self.num_heads, seq_len, 1)
-            probs = torch.softmax(torch.cat((scores, sink_logit), dim=-1), dim=-1)[..., :seq_len]
-
-        attn_output = torch.matmul(probs.to(v_full.dtype), v_full)  # [B, H, T, D]
+        if seq_len <= _MAX_UNTILED_ATTENTION_TOKENS:
+            # Preserve the original path and operation order for existing calibration jobs.
+            scores = torch.matmul(q.float(), k_full.float().transpose(-2, -1)) * self.scaling
+            keep = self._attn_mask(positions, scores.dtype)
+            scores = scores.masked_fill(~keep, float("-inf"))
+            sink_logit = None
+            if self.enable_sink_attention:
+                # sink 是额外一列（value 为 0），永远可见，只贡献一个 logit
+                q_kv = (q if sink_query is None else sink_query).float().reshape(
+                    bsz, self.num_kv_heads, self.group, seq_len, self.head_dim
+                )
+                sink_logit = (
+                    (q_kv * sink_key.float().view(1, self.num_kv_heads, 1, 1, self.head_dim)).sum(-1)
+                    * self.scaling
+                )  # [B, KV, G, T] -> [B, H, T]
+                sink_logit = sink_logit.view(bsz, self.num_heads, seq_len, 1)
+            if self.qfa_p_scale is None:
+                logits = scores if sink_logit is None else torch.cat((scores, sink_logit), dim=-1)
+                probs = torch.softmax(logits, dim=-1)[..., :seq_len]
+                attn_output = torch.matmul(probs.to(v_full.dtype), v_full)
+            else:
+                attn_output = qfa_pv(
+                    scores, v_full, p_scale=self.qfa_p_scale,
+                    block_size=128 if self.head_dim == 256 else 256, sink_logits=sink_logit,
+                )
+        else:
+            # Q/K/V fake-quant hooks above still observe the whole sequence once.  Only
+            # the quadratic score/PV portion is tiled, and every tile retains all keys.
+            sink_logit = None
+            if self.enable_sink_attention:
+                q_kv = (q if sink_query is None else sink_query).float().reshape(
+                    bsz, self.num_kv_heads, self.group, seq_len, self.head_dim
+                )
+                sink_logit = (
+                    (q_kv * sink_key.float().view(1, self.num_kv_heads, 1, 1, self.head_dim)).sum(-1)
+                    * self.scaling
+                ).view(bsz, self.num_heads, seq_len, 1)
+            key_t = k_full.float().transpose(-2, -1)
+            output_tiles = []
+            for start in range(0, seq_len, _LONG_ATTENTION_QUERY_TILE):
+                stop = min(start + _LONG_ATTENTION_QUERY_TILE, seq_len)
+                scores = torch.matmul(q[..., start:stop, :].float(), key_t)
+                scores.mul_(self.scaling)
+                keep = self._attn_mask(positions[start:stop], scores.dtype, key_positions=positions)
+                scores.masked_fill_(~keep, float("-inf"))
+                sink_tile = None if sink_logit is None else sink_logit[..., start:stop, :]
+                if self.qfa_p_scale is None:
+                    logits = scores if sink_tile is None else torch.cat((scores, sink_tile), dim=-1)
+                    probs = torch.softmax(logits, dim=-1)[..., :seq_len]
+                    output_tile = torch.matmul(probs.to(v_full.dtype), v_full)
+                else:
+                    output_tile = qfa_pv(
+                        scores, v_full, p_scale=self.qfa_p_scale,
+                        block_size=128 if self.head_dim == 256 else 256, sink_logits=sink_tile,
+                    )
+                output_tiles.append(output_tile)
+            attn_output = torch.cat(output_tiles, dim=-2)
         attn_output = attn_output.transpose(1, 2).reshape(bsz, seq_len, self.q_size)
         return self.o_proj(attn_output)
 
@@ -289,6 +364,7 @@ class IQuestQ1MoE(nn.Module):
         self.top_k = config.num_experts_per_tok
         self.hidden_size = config.hidden_size
         self.intermediate_size = config.intermediate_size
+        self.use_expert_modules_for_calibration = False
 
         self.router = nn.Linear(self.hidden_size, self.num_experts, bias=False)
         self.experts = nn.Module()
@@ -370,8 +446,16 @@ class IQuestQ1MoE(nn.Module):
                 continue
             idx = sorted_tok[start : start + n]
             rows = x[idx].to(gate3.dtype)
-            act = F.silu(rows @ gate3[e].t()) * (rows @ up3[e].t())
-            final.index_add_(0, idx, (act @ down3[e].t()).float() * sorted_w[start : start + n].unsqueeze(-1))
+            if self.use_expert_modules_for_calibration:
+                # linear_quant installs W8A8 modules under these names. Calling them
+                # propagates their activation and weight rounding into the next V observer.
+                fc = self.experts.fc[str(e)]
+                act = F.silu(fc.gate_proj(rows)) * fc.up_proj(rows)
+                expert_output = self.experts.proj[str(e)].down_proj(act)
+            else:
+                act = F.silu(rows @ gate3[e].t()) * (rows @ up3[e].t())
+                expert_output = act @ down3[e].t()
+            final.index_add_(0, idx, expert_output.float() * sorted_w[start : start + n].unsqueeze(-1))
             start += n
         return final.to(x.dtype).view(orig_shape)
 
@@ -406,7 +490,17 @@ class IQuestQ1DecoderLayer(nn.Module):
             self.attn_out_scale = getattr(config, "attn_out_scale", 1.0)
             self.ffn_out_scale = getattr(config, "ffn_out_scale", 1.0)
 
-    def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(self, positions: torch.Tensor, hidden_states: torch.Tensor, *,
+                collect_iquest_v_only: bool = False,
+                iquest_v_fit_positions: Optional[torch.Tensor] = None) -> Optional[torch.Tensor]:
+        if collect_iquest_v_only:
+            # Invoked through the decoder so the runner still aligns inputs to its device.
+            value = self.self_attn.project_v(self.attention_norm(hidden_states))
+            if self.self_attn.sliding_window is not None and iquest_v_fit_positions is not None:
+                self.self_attn.fa_v(value, fit_positions=iquest_v_fit_positions)
+            else:
+                self.self_attn.fa_v(value)
+            return None
         if self.use_sandwich_norm:
             norm_hidden_states = self.attention_norm(hidden_states)
             attn_output = self.self_attn(positions, norm_hidden_states)

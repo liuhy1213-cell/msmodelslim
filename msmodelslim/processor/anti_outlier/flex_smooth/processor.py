@@ -251,6 +251,8 @@ class FlexSmoothBaseProcessor(BaseSmoothProcessor):
             self.stats_collector.set_dist_helper(self.dist_helper)
 
         super().preprocess(request)
+        if self.adapter_config and isinstance(self.adapter, FlexSmoothQuantInterface):
+            self.adapter.prepare_smooth_subgraphs(request.module, self.adapter_config)
 
     def postprocess(self, request: BatchProcessRequest) -> None:
         # 同步激活统计信息，必须在super().postprocess(request)清理资源之前执行

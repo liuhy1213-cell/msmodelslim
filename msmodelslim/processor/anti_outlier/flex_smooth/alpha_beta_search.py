@@ -153,14 +153,21 @@ class FlexAWQSSZAlphaBetaSearcher(BaseAlphaBetaSearcher):
 
         Uses actual quantizer to evaluate parameter effectiveness
         """
-        # Save original weight
-        original_weight = linear.weight.data.clone()
+        scale_for_alpha = kwargs.get("scale_for_alpha")
+        # The matching-fold path temporarily replaces the parameter data.
+        # Restore the original view so checkpoint aliases are preserved.
+        original_weight = linear.weight.detach() if scale_for_alpha is not None else linear.weight.data.clone()
 
         try:
-            fp_golden = torch.matmul(act, linear.weight.T)
-            normal = torch.mean(fp_golden**2) ** 0.5
-            scale = torch.max(torch.abs(act), dim=0, keepdims=True)[0] ** alpha
-            scaled_act = act / scale
+            if scale_for_alpha is None:
+                fp_golden = torch.matmul(act, linear.weight.T)
+                scale = torch.max(torch.abs(act), dim=0, keepdims=True)[0] ** alpha
+                scaled_act = act / scale
+            else:
+                fp_golden = kwargs["reference"]
+                scale = scale_for_alpha(alpha)
+                # The upstream weight is folded with this same reciprocal.
+                scaled_act = act * (1.0 / scale)
             scaled_w_scale = linear.weight * scale
             linear.weight.data = scaled_w_scale
             quantizer = LinearQuantizer(config=self.qconfig)
@@ -179,7 +186,11 @@ class FlexAWQSSZAlphaBetaSearcher(BaseAlphaBetaSearcher):
             get_logger().debug("  - Deployed IR module: %s", type(ir_module).__name__)
             with torch.no_grad():
                 ir_result = ir_module(scaled_act)
-            normal_mse = (torch.mean((torch.abs(ir_result - fp_golden) ** 2)) ** 0.5) / normal
+            if scale_for_alpha is None:
+                normal = torch.mean(fp_golden**2) ** 0.5
+                normal_mse = torch.mean((ir_result - fp_golden).square()).sqrt() / normal
+            else:
+                normal_mse = (ir_result.float() - fp_golden).norm() / fp_golden.norm().clamp_min(1e-20)
 
             get_logger().debug("  - Normal MSE: %.6f", normal_mse)
             return normal_mse.item()
@@ -191,11 +202,18 @@ class FlexAWQSSZAlphaBetaSearcher(BaseAlphaBetaSearcher):
     def search_alpha(self, act: torch.Tensor, linear: nn.Linear, **kwargs) -> Tuple[float, float]:
         best_alpha = 0.0
         best_mse = kwargs.get('normal_mse_best', float('inf'))
+        scale_for_alpha = kwargs.get("scale_for_alpha")
+        if scale_for_alpha is not None:
+            reference = torch.matmul(act, linear.weight.T).float()
 
         for alpha in np.round(np.arange(0.0, 1.0 + self.search_step, self.search_step), decimals=2):
-            mse = self.evaluate_alpha_beta(act, linear, alpha, beta=0.0)
+            if scale_for_alpha is None:
+                mse = self.evaluate_alpha_beta(act, linear, alpha, beta=0.0)
+            else:
+                mse = self.evaluate_alpha_beta(act, linear, alpha, scale_for_alpha=scale_for_alpha,
+                                               reference=reference)
 
-            if best_mse is None or mse <= best_mse:
+            if best_mse is None or mse < best_mse or (scale_for_alpha is None and mse == best_mse):
                 best_mse = mse
                 best_alpha = alpha
 

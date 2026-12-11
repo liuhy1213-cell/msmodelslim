@@ -6,8 +6,8 @@ Verifies:
   2. The fa3_quant recipe include patterns cover all 88 attention modules.
   3. Every layer has an observer record with non-zero seen rows/calls.
   4. Exported c8_kv_v_scales.safetensors has 88 x uint8[1024].
-  5. For every channel: exported byte == shared_exp+127 from observer-recomputed
-     amax (E8M0), where amax = max(|min|, |max|) taken from the audit dump.
+  5. Reconstruct each channel's minmax scale and, if enabled, the winning SWA
+     scale from its candidate errors. Check both the IR exponent and saved bytes.
   6. Externalized bytes equal the original bytes still present in weight shards.
   7. Full and SWA layers are not copies of each other; sample stats are recorded.
 
@@ -107,9 +107,7 @@ def load_shard_scale_bytes(pkg):
     return found
 
 
-def recipe_matches_all(recipe_path, names):
-    with open(recipe_path, encoding="utf-8") as f:
-        recipe = yaml.safe_load(f)
+def recipe_matches_all(recipe, names):
     fa3 = None
     for proc in recipe["spec"]["process"]:
         if proc.get("type") == "fa3_quant":
@@ -126,6 +124,17 @@ def recipe_matches_all(recipe_path, names):
         if any(fnmatch.fnmatch(name, p) for p in include):
             matched.append(name)
     return matched, include, exclude
+
+
+def fitted_codes(record, baseline, key):
+    if not np.array_equal(record.get("baseline_codes"), baseline):
+        fail(f"{key}: fitting baseline disagrees with independently recomputed minmax codes")
+    delta = np.asarray(record.get("candidate_delta_sse"), dtype=np.float64)
+    if delta.shape != (5, baseline.size) or not np.isfinite(delta).all() or np.any(delta[0] != 0):
+        fail(f"{key}: invalid candidate reconstruction errors")
+    candidates = np.stack([baseline, baseline + 1, baseline + 2, baseline - 1, np.full_like(baseline, 127)])
+    winners = delta.argmin(axis=0)
+    return np.clip(candidates[winners, np.arange(baseline.size)], 0, 254)
 
 
 def main():
@@ -147,7 +156,10 @@ def main():
     if len(types) != args.layers or (args.layers == 88 and (n_full != 25 or n_swa != 63)):
         fail(f"layer type expansion mismatch: {len(types)}/{n_full}/{n_swa}")
 
-    matched, include, exclude = recipe_matches_all(args.recipe, names)
+    with open(args.recipe, encoding="utf-8") as f:
+        recipe = yaml.safe_load(f)
+    fit_swa = recipe["spec"].get("model_adapter", {}).get("swa_v_scale_fit", False)
+    matched, include, exclude = recipe_matches_all(recipe, names)
     if matched != names:
         missing = sorted(set(names) - set(matched))
         fail(f"recipe does not cover all attention layers, missing={missing[:5]}")
@@ -207,13 +219,15 @@ def main():
         pred_from_amax = e8m0_bytes_from_amax(amax, rec.get("observer_dtype", "torch.bfloat16"))
         exp_delta = int(np.max(np.abs(byte - pred_from_exp)))
         amax_delta_byte = int(np.max(np.abs(byte - pred_from_amax)))
+        expected_fit = fit_swa and ltype == "sliding_attention"
+        if ("v_scale_fit" in rec) != expected_fit:
+            fail(f"{key}: reconstruction fitting evidence disagrees with the recipe")
+        expected_codes = fitted_codes(rec["v_scale_fit"], pred_from_amax, key) if expected_fit else pred_from_amax
         if exp_delta != 0:
             failures.append(f"{key}: exported byte != round(shared_exp+127), max delta {exp_delta}")
-        if amax_delta_byte != 0:
-            bad = np.where(np.abs(byte - pred_from_amax) != 0)[0][:8].tolist()
-            failures.append(
-                f"{key}: exported byte != E8M0 recompute from min/max, max delta {amax_delta_byte}, channels {bad}"
-            )
+        if not np.array_equal(byte, expected_codes):
+            bad = np.flatnonzero(byte != expected_codes)[:8].tolist()
+            failures.append(f"{key}: exported E8M0 code differs from calibration evidence in channels {bad}")
         if not np.array_equal(se, ins):
             failures.append(f"{key}: qparam shared_exp != fa_quantizer.input_scale")
         if scale_key in shard:
@@ -236,6 +250,8 @@ def main():
             "amax_recompute_max_delta": amax_delta,
             "byte_vs_shared_exp_max_delta": exp_delta,
             "byte_vs_amax_recompute_max_delta": amax_delta_byte,
+            "fitted": bool(expected_fit),
+            "channels_changed_from_minmax": int(np.count_nonzero(byte != pred_from_amax)),
             "scale_bytes_min": int(byte.min()),
             "scale_bytes_max": int(byte.max()),
             "scale_bytes_mean": float(byte.mean()),
@@ -247,7 +263,7 @@ def main():
                     "amax": float(amax[c]),
                     "shared_exp": float(se[c]),
                     "byte": int(byte[c]),
-                    "recomputed_byte": int(pred_from_amax[c]),
+                    "recomputed_byte": int(expected_codes[c]),
                 }
                 for c in ch
             },

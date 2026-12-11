@@ -43,6 +43,7 @@ from msmodelslim.utils.logging import get_logger, logger_setter
 from msmodelslim.utils.distributed.dist_helper import DistHelper
 from msmodelslim.utils.validation.pydantic import validate_str_length
 from .interface import FA3QuantAdapterInterface, FA3QuantPlaceHolder
+from .iquest_vscale import IQuestVScaleFitter
 
 FA3_BRANCHES = ("fa_q", "fa_k", "fa_v")
 
@@ -146,10 +147,11 @@ class _FA3PerChannelObserver(nn.Module):
     输入 (B, H, S, D) → (B*S, H*D)，沿行维归约得到 (H*D,) 的 per-(head,dim) min/max。
     """
 
-    def __init__(self, name: str = ""):
+    def __init__(self, name: str = "", fit_v_scale: bool = False):
         super().__init__()
         minmax_config = MinMaxObserverConfig(dim=[0], keepdim=False, aggregation_type="max")
         self._observer = MsMinMaxObserver(minmax_config)
+        self.v_scale_fitter = IQuestVScaleFitter() if fit_v_scale else None
         self._dist_helper = None
         self._name = name
         # 审计计数：forward 收到的样本行数（B*S），用于证明 observer 真被调用。
@@ -167,11 +169,17 @@ class _FA3PerChannelObserver(nn.Module):
         return getattr(impl, "max_val", None)
 
     @torch.no_grad()
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, fit_positions: Optional[torch.Tensor] = None) -> torch.Tensor:
         # (B, H, S, D) → (B, S, H, D) → (B*S, H*D)，沿 N 归约得到 channel-wise min/max
         x_t = x.transpose(-2, -3)
         samples = x_t.reshape(-1, x_t.shape[-1] * x_t.shape[-2])
         sync = self._dist_helper is not None and self._dist_helper.is_shared(self._name)
+        if self.v_scale_fitter is not None:
+            fit_samples = samples
+            if fit_positions is not None:
+                selected = x_t.index_select(-3, fit_positions.to(device=x.device))
+                fit_samples = selected.reshape(-1, samples.shape[-1])
+            self.v_scale_fitter.update(fit_samples)
         self._observer.update(samples, sync=sync)
         self._audit_rows += int(samples.shape[0])
         self._audit_calls += 1
@@ -201,6 +209,7 @@ class FA3QuantProcessor(AutoSessionProcessor):
         self.include = ConfigSet(config.include)
         self.exclude = ConfigSet(config.exclude)
         self.dist_helper: Optional[DistHelper] = None
+        self._collect_iquest_v_only = False
 
     def _resolve_branch_qconfig(self, fa_prefix: str) -> Optional[QConfig]:
         if self.config.details:
@@ -224,6 +233,7 @@ class FA3QuantProcessor(AutoSessionProcessor):
         return True
 
     def preprocess(self, request: BatchProcessRequest) -> None:
+        self._collect_iquest_v_only = False
         # 1) 调用适配器接口注入占位模块（如果提供）
         # 期望适配器实现方法：install_fa3_placeholders(module, should_inject) -> None
         try:
@@ -242,6 +252,28 @@ class FA3QuantProcessor(AutoSessionProcessor):
 
             fa_prefix = name.rsplit('.', 1)[-1]
             qconfig = self._resolve_branch_qconfig(fa_prefix)
+            qk_alg = getattr(submodule, "iquest_qk_scale_alg", None)
+            if qk_alg is not None:
+                if (qk_alg != 1 or fa_prefix not in ("fa_q", "fa_k") or qconfig is None
+                        or qconfig.scope != QScope.PER_BLOCK or qconfig.dtype != QDType.MXFP8
+                        or not qconfig.symmetric or qconfig.method != "minmax"):
+                    raise ValueError(f"{name}: IQuest scale_alg=1 requires a symmetric per-block MXFP8 minmax Q/K branch")
+                # Dynamic Q/K need no statistics. Install before collecting V
+                # so that the calibrated attention forward already uses them.
+                self._process_per_block(qconfig, name, scale_alg=qk_alg)
+                continue
+            fit_v_scale = getattr(submodule, "iquest_fit_v_scale", False)
+            if getattr(submodule, "iquest_collect_v_only", False) and qconfig and qconfig.scope == QScope.PER_CHANNEL:
+                # No Q/K observer needs a full forward when both are dynamic.
+                qk = [self._resolve_branch_qconfig(branch) for branch in ("fa_q", "fa_k")]
+                self._collect_iquest_v_only = all(cfg is None or cfg.scope == QScope.PER_BLOCK for cfg in qk)
+            if fit_v_scale:
+                if (fa_prefix != "fa_v" or qconfig is None or qconfig.scope != QScope.PER_CHANNEL
+                        or qconfig.dtype != QDType.MXFP8 or not qconfig.symmetric or qconfig.method != "minmax"):
+                    raise ValueError(f"{name}: IQuest SWA V-scale fitting requires symmetric per-channel MXFP8 minmax")
+                if dist.is_initialized() and dist.get_world_size() > 1:
+                    raise UnsupportedError("IQuest SWA V-scale fitting supports a single calibration rank",
+                                           action="Run IQuest calibration with world size 1")
             if qconfig is None:
                 # 未配置分支：保留占位符（纯透传，零开销）
                 continue
@@ -250,7 +282,7 @@ class FA3QuantProcessor(AutoSessionProcessor):
                 # 保留占位符可避免校准阶段对 Q/K 做无谓统计（如 recall_window 排序）
                 continue
             if qconfig.scope == QScope.PER_CHANNEL:
-                observer = _FA3PerChannelObserver(name=name)
+                observer = _FA3PerChannelObserver(name=name, fit_v_scale=fit_v_scale)
             else:
                 observer = _FA3PerHeadObserver(ratio=submodule.get_ratio(), name=name)
             self.model.set_submodule(name, observer)
@@ -262,6 +294,13 @@ class FA3QuantProcessor(AutoSessionProcessor):
                 if not isinstance(submodule, (_FA3PerHeadObserver, _FA3PerChannelObserver)):
                     continue
                 submodule.set_dist_helper(self.dist_helper)
+
+    def process(self, request: BatchProcessRequest) -> None:
+        if not self._collect_iquest_v_only:
+            return super().process(request)
+        with torch.no_grad():
+            for args, kwargs in request.datas:
+                request.module(*args, **kwargs, collect_iquest_v_only=True)
 
     def postprocess(self, request: BatchProcessRequest) -> None:
         # 遍历所有 observer/占位符：静态 observer 先同步统计量再建 IR；动态占位符直接建动态 IR
@@ -302,6 +341,11 @@ class FA3QuantProcessor(AutoSessionProcessor):
                 )
         # 清理 dist_helper
         self.dist_helper = None
+        if self._collect_iquest_v_only:
+            # The observer pass has no decoder outputs. Use the finalized Q/K/V
+            # modules for the actual forward that supplies the next layer's input.
+            with torch.no_grad():
+                super().process(request)
 
     def _process_per_head(self, fa_config: Union[QConfig, FA3AttentionDetails], name: str, submodule: nn.Module):
         # per-head 需要从 observer 获取统计数据
@@ -340,8 +384,18 @@ class FA3QuantProcessor(AutoSessionProcessor):
             q_scope=fa_config.scope,
             symmetric=fa_config.symmetric,
         )
+        audit_enabled = bool(os.environ.get("IQUEST_VSCALE_AUDIT"))
+        v_fit_audit = None
+        v_scale_fitter = getattr(submodule, "v_scale_fitter", None)
+        if v_scale_fitter is not None:
+            minmax_exp = q_param.ext["scale"]
+            v_fit_audit = {} if audit_enabled else None
+            fitted_exp = v_scale_fitter.fit(minmax_exp, audit=v_fit_audit)
+            q_param.ext["scale"] = fitted_exp
+            changed = int(torch.count_nonzero(fitted_exp != minmax_exp).item())
+            get_logger().info("IQuest SWA V-scale fit at %s changed %d/%d channels", name, changed, fitted_exp.numel())
         fa_quantizer = qir.AutoFakeQuantActivation.create(q_param)
-        if os.environ.get("IQUEST_VSCALE_AUDIT"):
+        if audit_enabled:
             shared_exp = q_param.ext.get("scale")
             if isinstance(shared_exp, torch.Tensor):
                 shared_exp = shared_exp.detach().to(torch.float32).cpu()
@@ -358,6 +412,7 @@ class FA3QuantProcessor(AutoSessionProcessor):
                 "amax": amax.detach().to(torch.float32).cpu().tolist(),
                 "shared_exp": shared_exp.tolist() if isinstance(shared_exp, torch.Tensor) else None,
                 "input_scale": input_scale.tolist() if isinstance(input_scale, torch.Tensor) else None,
+                **({"v_scale_fit": v_fit_audit} if v_fit_audit is not None else {}),
             })
         self.model.set_submodule(name, fa_quantizer)
 
@@ -367,8 +422,10 @@ class FA3QuantProcessor(AutoSessionProcessor):
         fa_quantizer = qir.AutoFakeQuantActivation.create(q_param)
         self.model.set_submodule(name, fa_quantizer)
 
-    def _process_per_block(self, fa_config: Union[QConfig, FA3AttentionDetails], name: str):
+    def _process_per_block(self, fa_config: Union[QConfig, FA3AttentionDetails], name: str, scale_alg=None):
         # 创建空的QParam，per-block在forward中动态计算
         q_param = QParam(scheme=fa_config.to_scheme())
         fa_quantizer = qir.AutoFakeQuantActivation.create(q_param)
+        if scale_alg is not None:
+            fa_quantizer.scale_alg = scale_alg
         self.model.set_submodule(name, fa_quantizer)

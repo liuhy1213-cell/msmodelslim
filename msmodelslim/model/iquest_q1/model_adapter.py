@@ -40,21 +40,25 @@ See the Mulan PSL v2 for more details.
 ``routed_experts`` 布局，一条命令直接产出可部署权重。
 """
 
+import json
 import os
 from collections import defaultdict
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Callable, Dict, Generator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Generator, List, Literal, Optional, Tuple
 from unittest.mock import patch
 
+import numpy as np
 import torch
+from pydantic import BaseModel, ConfigDict, Field
 from safetensors import safe_open
 from torch import nn
 from tqdm import tqdm
 
 from msmodelslim.core.base.protocol import ProcessRequest
 from msmodelslim.core.const import DeviceType
+from msmodelslim.core.graph.adapter_types import AdapterConfig, MappingConfig
 from msmodelslim.core.quant_service.modelslim_v1.save.interface import AscendV1SaveTransformInterface
 from msmodelslim.model.common.layer_wise_forward import (
     TransformersForwardBreak,
@@ -67,8 +71,9 @@ from msmodelslim.model.interface_hub import (
     ModelSlimPipelineInterfaceV1,
     FA3QuantAdapterInterface,
     FA3QuantPlaceHolder,
+    FlexSmoothQuantInterface,
 )
-from msmodelslim.utils.exception import InvalidModelError
+from msmodelslim.utils.exception import InvalidDatasetError, InvalidModelError
 from msmodelslim.utils.logging import logger_setter, get_logger
 from msmodelslim.utils.security import get_valid_read_path, json_safe_load, MAX_READ_FILE_SIZE_512G
 
@@ -78,12 +83,76 @@ from .iquest_q1_model import (
     IQuestQ1DecoderLayer,
     IQuestQ1MoE,
     IQuestQ1Model,
-    layer_types,
+    get_layer_sliding_window_size,
 )
 
-# 标定序列长度上限。qwen3_cot_w4a4.json 最长 2661 token，4096 等于不截断；
-# 换成更长的标定集时可用 IQUEST_CALIB_SEQ_LEN 收窄（CPU 上 T^2 很贵）。
-MAX_CALIB_SEQ_LEN = int(os.environ.get("IQUEST_CALIB_SEQ_LEN", "4096"))
+def _layer_windows(config, count):
+    """Use the decoder's layer layout, including full-only configurations without a window."""
+    windows = []
+    for i in range(count):
+        try:
+            window = get_layer_sliding_window_size(config, i)
+        except (AttributeError, TypeError, ValueError) as exc:
+            raise InvalidModelError(f"Invalid IQuest attention layout at layer {i}: {exc}",
+                                    action="Check the layer pattern and sliding_window in config.json.") from exc
+        if window is not None and (type(getattr(config, "sliding_window", None)) is not int or window <= 0):
+            raise InvalidModelError(f"Invalid sliding_window for SWA layer {i}: {config.sliding_window!r}",
+                                    action="Set a positive integer sliding_window in config.json.")
+        windows.append(window)
+    return windows
+
+
+def _calibration_record(item):
+    # FileDatasetLoader leaves JSONL records without inputs_pretokenized as raw JSON lines.
+    if isinstance(item, str) and item.lstrip().startswith("{"):
+        try:
+            record = json.loads(item)
+        except json.JSONDecodeError:
+            return item
+        if isinstance(record, dict) and (
+            "prompt_token_ids" in record or "completion_token_ids" in record
+            or ("split" in record and any(k in record for k in ("text", "prompt", "inputs_pretokenized")))
+        ):
+            return record
+    return item
+
+
+def _v_fit_positions(prompt_len, completion_len, window, device):
+    """Match script/quantize/swa_vscale_fit/collect_v.py on the original token trajectory."""
+    total = prompt_len + completion_len
+    positions = set(np.linspace(0, prompt_len - 1, min(256, prompt_len), dtype=int).tolist())
+    positions.update(np.linspace(prompt_len, total - 1, min(256, completion_len), dtype=int).tolist())
+    positions.update(i for i in range(window - 2, window + 2) if 0 <= i < total)
+    return torch.tensor(sorted(positions), dtype=torch.long, device=device)
+
+
+class IQuestQ1AdapterConfig(BaseModel):
+    """IQuest calibration options under `spec.model_adapter` in a quantization recipe."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    qfa_p_mode: Literal["eager", "exact_max", "ln2_aligned"] = Field(
+        default="eager", description="标定注意力概率使用的计算路径。"
+    )
+    qfa_full_p_scale: Literal[1, 448] = Field(
+        default=1, description="QFA 回放的全注意力 P 缩放系数；滑窗层固定使用 448。"
+    )
+    qfa_qk_rotation: Literal["none", "hadamard"] = Field(
+        default="none", description="标定时 Q/K 的在线旋转，需与 vLLM-Ascend 的 c8_qk_rotation 一致。"
+    )
+    qfa_full_qk_scale_alg: Optional[Literal[1]] = Field(
+        default=None, description="Full attention 的动态 MXFP8 Q/K 使用昇腾 scale_alg=1；省略时沿用原配方。"
+    )
+    qfa_swa_qk_scale_alg: Optional[Literal[1]] = Field(
+        default=None, description="SWA 的动态 MXFP8 Q/K 使用昇腾 scale_alg=1；省略时沿用原配方。"
+    )
+    swa_v_scale_fit: bool = Field(
+        default=False, strict=True, description="用标定前向中 SWA 的 V 重构误差选择静态逐通道 E8M0 尺度。"
+    )
+    calibration_max_seq_len: Optional[int] = Field(
+        default=None, gt=0, strict=True,
+        description="标定样本的长度上限，默认 4096，可由 IQUEST_CALIB_SEQ_LEN 覆盖。"
+    )
 
 
 @contextmanager
@@ -103,21 +172,69 @@ class IQuestQ1ModelAdapter(
     ModelInfoInterface,
     ModelSlimPipelineInterfaceV1,
     FA3QuantAdapterInterface,
+    FlexSmoothQuantInterface,
     AscendV1SaveTransformInterface,
 ):
     def __init__(self, model_type: str, model_path: Path, trust_remote_code: bool = False):
         super().__init__(model_type, model_path, trust_remote_code)
         self._expert_fuser = ExpertFuser(self.config.num_experts)
-        types = layer_types(self.config)
+        self._adapter_config = IQuestQ1AdapterConfig()
+        windows = _layer_windows(self.config, self.config.num_hidden_layers)
         get_logger().info(
             "IQuest-Q1: %d layers (%d full / %d sliding, window=%s), %d experts top-%d",
-            len(types),
-            types.count("full_attention"),
-            types.count("sliding_attention"),
+            len(windows),
+            windows.count(None),
+            len(windows) - windows.count(None),
             getattr(self.config, "sliding_window", None),
             self.config.num_experts,
             self.config.num_experts_per_tok,
         )
+
+    def apply_adapter_config(self, config: IQuestQ1AdapterConfig) -> None:
+        if config.qfa_qk_rotation == "hadamard" and self.config.head_dim != 128:
+            raise ValueError("IQuest C8 Q/K Hadamard requires head_dim=128, matching vLLM-Ascend")
+        self._adapter_config = config
+
+    def _configure_attention(self, attention: IQuestQ1Attention) -> None:
+        attention.qfa_qk_rotation = self._adapter_config.qfa_qk_rotation
+        attention.qfa_p_ln2_aligned = self._adapter_config.qfa_p_mode == "ln2_aligned"
+        if self._adapter_config.qfa_p_mode != "eager":
+            attention.qfa_p_scale = (
+                448 if attention.sliding_window is not None else self._adapter_config.qfa_full_p_scale
+            )
+        else:
+            attention.qfa_p_scale = None
+
+    def _configure_layer(self, layer: IQuestQ1DecoderLayer) -> None:
+        self._configure_attention(layer.self_attn)
+        if isinstance(layer.mlp, IQuestQ1MoE):
+            options = self._adapter_config
+            layer.mlp.use_expert_modules_for_calibration = (
+                options.swa_v_scale_fit or options.qfa_full_qk_scale_alg == 1 or options.qfa_swa_qk_scale_alg == 1
+            )
+
+    def get_adapter_config_for_subgraph(self) -> List[AdapterConfig]:
+        dense_layers = set(self.config.mlp_only_layers or ())
+        configs = []
+        for idx in range(self._visit_limit()):
+            if idx in dense_layers:
+                continue
+            prefix = f"model.layers.{idx}.mlp.experts"
+            for expert in range(self.config.num_experts):
+                configs.append(AdapterConfig(
+                    subgraph_type="up-down",
+                    mapping=MappingConfig(
+                        source=f"{prefix}.fc.{expert}.up_proj",
+                        targets=[f"{prefix}.proj.{expert}.down_proj"],
+                    ),
+                ))
+        return configs
+
+    def prepare_smooth_subgraphs(self, module: nn.Module, subgraphs: List[AdapterConfig]) -> None:
+        if isinstance(module, IQuestQ1DecoderLayer) and isinstance(module.mlp, IQuestQ1MoE):
+            # The fused checkpoint tensors are separate from the modules
+            # that receive the hooks, smoothing, and final quantization.
+            module.mlp.use_expert_modules_for_calibration = True
 
     # ===== ModelInfoInterface =====
 
@@ -215,6 +332,7 @@ class IQuestQ1ModelAdapter(
         with torch.device("cpu"), default_dtype(torch.bfloat16):
             with patch.object(nn.Linear, "reset_parameters", lambda _self: None):
                 layer = IQuestQ1DecoderLayer(self.config, idx)
+        self._configure_layer(layer)
 
         state_dict, fused = self._layer_state_dict(idx)
         layer.load_state_dict(state_dict, strict=True)
@@ -245,35 +363,83 @@ class IQuestQ1ModelAdapter(
     # ===== ModelSlimPipelineInterfaceV1 =====
 
     def handle_dataset(self, dataset: Any, device: DeviceType = DeviceType.NPU) -> List[Any]:
-        """tokenize 标定集，每条返回 ``[input_ids, attention_mask]``。"""
+        """Prepare text or fixed token trajectories; explicit holdouts never enter calibration."""
         dev = "npu" if device is DeviceType.NPU else "cpu"
+        recipe_cap = self._adapter_config.calibration_max_seq_len or 4096
+        cap = int(os.environ.get("IQUEST_CALIB_SEQ_LEN", str(recipe_cap)))
+        if cap <= 0:
+            raise InvalidDatasetError(f"IQUEST_CALIB_SEQ_LEN={cap} must be positive")
+        window = None
+        if self._adapter_config.swa_v_scale_fit:
+            windows = _layer_windows(self.config, self._visit_limit())
+            window = max((w for w in windows if w is not None), default=None)
+            if window is None:
+                get_logger().info("No SWA layers in this run; SWA V scale fitting has no target.")
         processed: List[Any] = []
+        longest = longest_fixed = holdouts = sampled_rows = 0
         for item in tqdm(dataset, desc="Processing calibration dataset"):
-            if isinstance(item, dict):
-                # lab_calib 的 jsonl 用 inputs_pretokenized，json 是裸字符串列表
-                text = item.get("text") or item.get("prompt") or item.get("inputs_pretokenized")
-                if text is None:
-                    text = str(item)
-            else:
-                text = str(item)
-            enc = self.tokenizer(
-                text,
-                return_tensors="pt",
-                truncation=True,
-                max_length=MAX_CALIB_SEQ_LEN,
-            )
-            if enc["input_ids"].shape[1] < 8:
-                get_logger().warning("Skip calibration sample shorter than 8 tokens: %r", text[:32])
+            item = _calibration_record(item)
+            if isinstance(item, dict) and item.get("split") == "holdout":
+                holdouts += 1
                 continue
-            processed.append([enc["input_ids"].to(dev), enc["attention_mask"].to(dev)])
+            fit_positions = None
+            if isinstance(item, dict) and ("prompt_token_ids" in item or "completion_token_ids" in item):
+                if item.get("split", "fit") != "fit":
+                    raise InvalidDatasetError("Expected trajectory split 'fit' or 'holdout'.")
+                parts = [item.get("prompt_token_ids"), item.get("completion_token_ids")]
+                if not all(isinstance(ids, list) and all(type(i) is int and i >= 0 for i in ids) for ids in parts):
+                    raise InvalidDatasetError(
+                        "Expected prompt_token_ids and completion_token_ids as lists of nonnegative integers."
+                    )
+                ids = parts[0] + parts[1]
+                longest_fixed = max(longest_fixed, len(ids))
+                if window is not None and 8 <= len(ids) <= cap:
+                    fit_positions = _v_fit_positions(len(parts[0]), len(parts[1]), window, dev)
+                ids = torch.tensor(ids[:cap], dtype=torch.long).unsqueeze(0)
+                mask = torch.ones_like(ids)
+            else:
+                text = item
+                if isinstance(item, dict):
+                    text = item.get("text") or item.get("prompt") or item.get("inputs_pretokenized")
+                    if text is None:
+                        text = str(item)
+                enc = self.tokenizer(str(text), return_tensors="pt", truncation=True, max_length=cap)
+                ids, mask = enc["input_ids"], enc["attention_mask"]
+            length = int(mask.count_nonzero().item())
+            if length < 8:
+                get_logger().warning("Skip calibration sample shorter than 8 tokens.")
+                continue
+            longest = max(longest, length)
+            if fit_positions is None:
+                processed.append([ids.to(dev), mask.to(dev)])
+            else:
+                processed.append(dict(input_ids=ids.to(dev), attention_mask=mask.to(dev),
+                                      iquest_v_fit_positions=fit_positions))
+                sampled_rows += fit_positions.numel()
+        get_logger().info("Prepared %d fit samples, skipped %d holdouts; device=%s, longest=%d, "
+                          "calibration_max_seq_len=%d, SWA fitting window=%s",
+                          len(processed), holdouts, dev, longest, cap, window)
+        if window is not None and longest_fixed > cap:
+            raise InvalidDatasetError(
+                f"Fixed fit trajectory has {longest_fixed} tokens; after truncation longest={longest}, "
+                f"calibration_max_seq_len={cap}, sliding_window={window}.",
+                action=f"Set calibration_max_seq_len (or IQUEST_CALIB_SEQ_LEN) to at least {longest_fixed} "
+                       "to preserve the fixed fit trajectories.",
+            )
+        if window is not None and longest <= window:
+            raise InvalidDatasetError(
+                f"SWA V scale fitting needs a fit sequence longer than sliding_window={window}; "
+                f"after truncation longest={longest}, calibration_max_seq_len={cap}.",
+                action="Supply a longer fit sample and set calibration_max_seq_len (or IQUEST_CALIB_SEQ_LEN) "
+                       "above the sliding window.",
+            )
         if not processed:
             raise InvalidModelError(
                 "标定集为空或全部太短。",
                 action="请提供非空的标定数据。",
             )
-        get_logger().info(
-            "Prepared %d calibration samples (device=%s, max_len=%d)", len(processed), dev, MAX_CALIB_SEQ_LEN
-        )
+        if sampled_rows:
+            get_logger().info("Fixed trajectories provide %d sampled V fitting rows per SWA layer.", sampled_rows)
         return processed
 
     def init_model(self, device: DeviceType = DeviceType.NPU) -> nn.Module:
@@ -288,6 +454,7 @@ class IQuestQ1ModelAdapter(
         finally:
             self.config.num_hidden_layers = origin
 
+        self._configure_layer(model.layers[0])
         state_dict = get_state_dict(self.model_path, model)
         missing = set(dict(model.named_parameters())) - set(state_dict)
         if missing:
@@ -314,8 +481,10 @@ class IQuestQ1ModelAdapter(
 
     def generate_model_forward(self, model: nn.Module, inputs: Any) -> Generator[ProcessRequest, Any, None]:
         """跑一次真实前向截住 layer0 的入参，再逐层 yield。"""
+        fit_positions = None
         if isinstance(inputs, dict):
             input_ids = inputs["input_ids"]
+            fit_positions = inputs.get("iquest_v_fit_positions")
         elif isinstance(inputs, (list, tuple)):
             input_ids = inputs[0]
         else:
@@ -345,7 +514,8 @@ class IQuestQ1ModelAdapter(
 
         positions, hidden_states = captured["args"]
         for name, layer in self.generate_decoder_layer(model):
-            hidden_states = yield ProcessRequest(name, layer, (positions, hidden_states), {})
+            kwargs = {} if fit_positions is None else {"iquest_v_fit_positions": fit_positions}
+            hidden_states = yield ProcessRequest(name, layer, (positions, hidden_states), kwargs)
 
     def enable_kv_cache(self, model: nn.Module, need_kv_cache: bool) -> None:
         # 标定前向是整条序列的 eager 注意力，没有 KV cache；只同步配置位。
@@ -364,9 +534,22 @@ class IQuestQ1ModelAdapter(
             if not should_inject(full_name) or hasattr(module, "fa_q"):
                 continue
             prefix = f"{name}." if name else ""
-            root_module.set_submodule(f"{prefix}fa_q", FA3QuantPlaceHolder(ratio=1.0))
-            root_module.set_submodule(f"{prefix}fa_k", FA3QuantPlaceHolder(ratio=1.0))
-            root_module.set_submodule(f"{prefix}fa_v", FA3QuantPlaceHolder(ratio=1.0))
+            qk_scale_alg = (self._adapter_config.qfa_full_qk_scale_alg if module.sliding_window is None
+                            else self._adapter_config.qfa_swa_qk_scale_alg)
+            for branch in ("fa_q", "fa_k"):
+                placeholder = FA3QuantPlaceHolder(ratio=1.0)
+                placeholder.iquest_qk_scale_alg = qk_scale_alg
+                root_module.set_submodule(f"{prefix}{branch}", placeholder)
+            fa_v = FA3QuantPlaceHolder(ratio=1.0)
+            fa_v.iquest_fit_v_scale = self._adapter_config.swa_v_scale_fit and module.sliding_window is not None
+            # All included layers propagate the finalized C8 path, including Full
+            # layers whose static V uses only minmax.
+            fa_v.iquest_collect_v_only = isinstance(root_module, IQuestQ1DecoderLayer) and (
+                self._adapter_config.swa_v_scale_fit
+                or self._adapter_config.qfa_full_qk_scale_alg is not None
+                or self._adapter_config.qfa_swa_qk_scale_alg is not None
+            )
+            root_module.set_submodule(f"{prefix}fa_v", fa_v)
             get_logger().info("Injected FA3 placeholders into %s", full_name)
 
     # ===== AscendV1SaveTransformInterface =====

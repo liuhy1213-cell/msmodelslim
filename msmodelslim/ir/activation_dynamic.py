@@ -26,6 +26,7 @@ from msmodelslim.ir.qal import QABCRegistry, QScope, QDType, QParam, QStorage
 from msmodelslim.ir.api import calculate_qparam
 from msmodelslim.utils.logging import logger_setter
 from .auto import AutoFakeQuantActivation
+from .mx_scale_alg import fake_quant_mxfp8_scale_alg1
 from .const import fp8_e4m3_per_token_sym, int8_per_token_sym, mxfp4_per_block_sym, mxfp8_per_block_sym
 from msmodelslim.core.observer import MsMinMaxBlockObserver, MinMaxBlockObserverConfig
 from msmodelslim.ir.utils import reshape_to_blocks, undo_reshape_to_blocks
@@ -96,9 +97,12 @@ class FakeQuantActivationPerBlock(AutoFakeQuantActivation):
         super().__init__()
         self.x_q_scheme = x_q_param.scheme
         self.mx_finfo = x_q_param.scheme.dtype.mx_finfo
+        self.scale_alg = None
         self.x_minmax_block_observer = MsMinMaxBlockObserver(MinMaxBlockObserverConfig(axes=-1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if getattr(self, "scale_alg", None) == 1:
+            return fake_quant_mxfp8_scale_alg1(x)
         original_shape = x.shape
         # 沿最后一维 (head_dim) 分块, block_size=32
         x_reshaped, axes, _, padded_shape = reshape_to_blocks(x, [-1], self.mx_finfo.block_size)
