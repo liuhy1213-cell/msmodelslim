@@ -77,7 +77,7 @@ spec:
       exclude:
         - "*sink*"
 
-  dataset: records.jsonl
+  dataset: iquest_q1_swa_vscale_records.jsonl
   save:
     - type: ascendv1_saver
       part_file_size: 4
